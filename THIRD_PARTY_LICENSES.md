@@ -26,3 +26,9 @@ Tracked per `BUILD_PLAN.md` §3. All dependencies in use are permissive (Apache-
 | `tracing` | `0.1.44` | `MIT` | Structured logging |
 | `tracing-subscriber` | `0.3.23` | `MIT` | Log formatting |
 | `url` | `2.5.9` | `MIT OR Apache-2.0` | URL parsing and scheme validation |
+| `winres` | `0.1.12` | `MIT` | Build-time Windows resource embedding (executable icon) |
+| `toml` | `0.5.11` | `MIT OR Apache-2.0` | Transitive build dependency of `winres` |
+
+## Assets
+
+- **App icon** (`assets/icons/sift.png`, `assets/icons/sift.ico`): placeholder artwork sourced from [Pinterest](https://pin.it/4HcoAT1Vx). It is not original to this project and is **not** covered by the code license. Replace with original artwork before any public, commercial, or redistributable release.

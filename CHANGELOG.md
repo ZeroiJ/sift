@@ -4,6 +4,10 @@ All notable changes and checkpoint milestones for **Sift** (personal Gmail deskt
 
 ## [Unreleased]
 
+### Added
+- Project `README.md` with overview, requirements, setup, Gmail app-password instructions, roadmap, and security notes.
+- App icon assets (`assets/icons/sift.png`, `assets/icons/sift.ico`) and Windows executable icon embedding via `crates/app/build.rs` + `winres`.
+
 ### Checkpoint 1 — `mail-core` IMAP Sync & CLI
 - Renamed desktop package/binary to `sift` (`cargo run -p sift`) and updated window title to `"Sift"`.
 - Implemented domain models (`crates/mail-core/src/model.rs`) and error classification (`crates/mail-core/src/error.rs`).
