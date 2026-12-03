@@ -1,7 +1,13 @@
 //! Core mail logic (headless, UI-free).
 
 pub mod error;
+pub mod imap;
+pub mod mime;
+pub mod model;
 pub mod sanitize;
+pub mod store;
+pub mod sync;
+pub mod thread;
 
 /// Verifies at runtime that the bundled SQLite engine has FTS5 enabled.
 pub fn verify_sqlite_fts5() -> rusqlite::Result<()> {

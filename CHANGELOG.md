@@ -4,6 +4,14 @@ All notable changes and checkpoint milestones for **Sift** (personal Gmail deskt
 
 ## [Unreleased]
 
+### Checkpoint 1 — `mail-core` IMAP Sync & CLI
+- Renamed desktop package/binary to `sift` (`cargo run -p sift`) and updated window title to `"Sift"`.
+- Implemented domain models (`crates/mail-core/src/model.rs`) and error classification (`crates/mail-core/src/error.rs`).
+- Implemented SQLite schema migrations (`accounts`, `mailboxes`, `threads`, `messages`, `messages_fts`, `sync_state`), `UIDVALIDITY` invalidation, thread stat rollups, and FTS5 search (`crates/mail-core/src/store.rs`).
+- Implemented RFC 5322 / RFC 2047 header decoding (`crates/mail-core/src/mime.rs`) and `X-GM-THRID` + `References`/subject fallback threading (`crates/mail-core/src/thread.rs`).
+- Implemented TLS Gmail IMAP client (`crates/mail-core/src/imap.rs`) with `ID`, `CAPABILITY` (`X-GM-EXT-1`), Modified UTF-7 folder decoding, and raw `UID FETCH` (`X-GM-MSGID`, `X-GM-THRID`, `X-GM-LABELS`, `BODY.PEEK`).
+- Implemented single-connection sequential sync orchestration with exponential backoff (`crates/mail-core/src/sync.rs`) and env-driven CLI (`crates/mail-core/src/bin/sift_cli.rs`) documented in `docs/c1-sync.md`.
+
 ### Checkpoint 0 — Spike & Toolchain Verification
 - Initialized Rust workspace (`crates/mail-core`, `crates/mail-render`, `crates/app`) with exact pinned versions in `Cargo.toml` and `Cargo.lock`, plus license tracking in `THIRD_PARTY_LICENSES.md`.
 - Verified Windows toolchain (`rustc 1.100.1`, VS 2022 VC++ Tools, Windows SDK `10.0.26100.0`) by building and launching a native GPUI window via `gpui-kit 0.12.0` (`gpui-pre 0.3.15`).
