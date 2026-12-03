@@ -3,6 +3,7 @@ mod block_view;
 use block_view::{render_blocks, slate};
 use gpui_kit::base::TextSelectionHandle;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::*;
 use mail_core::sanitize::SanitizePolicy;
 use mail_render::{RenderedDocument, html_to_blocks};
@@ -149,48 +150,60 @@ impl Render for SpikeApp {
             .flex()
             .flex_col()
             .size_full()
+            .min_h_0()
             .bg(rgb(slate::CANVAS))
             .p_6()
             .items_center()
             .child(
                 div()
-                    .id("spike-reader-pane")
                     .w_full()
                     .max_w(px(720.))
                     .flex_1()
-                    .overflow_y_scroll()
+                    .min_h_0()
                     .bg(rgb(slate::PANE))
                     .rounded(px(8.))
                     .border_1()
                     .border_color(rgb(slate::HAIRLINE))
-                    .p_6()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
+                    .overflow_hidden()
                     .child(
                         div()
-                            .pb_3()
-                            .border_b_1()
-                            .border_color(rgb(slate::HAIRLINE))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
+                            .id("spike-reader-pane")
+                            .size_full()
+                            .overflow_y_scrollbar()
                             .child(
                                 div()
-                                    .text_size(px(20.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(slate::TEXT_PRIMARY))
-                                    .child("Slate Dispatch #14 — Checkpoint 0 Block Renderer"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(rgb(slate::TEXT_SECONDARY))
-                                    .child("From: dispatch@example.com  ·  To: you@gmail.com"),
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .p_6()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .pb_3()
+                                            .border_b_1()
+                                            .border_color(rgb(slate::HAIRLINE))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(20.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(slate::TEXT_PRIMARY))
+                                                    .child("Slate Dispatch #14 — Checkpoint 0 Block Renderer"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .text_color(rgb(slate::TEXT_SECONDARY))
+                                                    .child("From: dispatch@example.com  ·  To: you@gmail.com"),
+                                            ),
+                                    )
+                                    .children(image_banner)
+                                    .children(rendered_blocks),
                             ),
-                    )
-                    .children(image_banner)
-                    .children(rendered_blocks),
+                    ),
             )
     }
 }
@@ -198,7 +211,9 @@ impl Render for SpikeApp {
 fn main() {
     tracing_subscriber::fmt::init();
 
-    gpui_kit::application().run(|cx| {
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
         gpui_kit::init(cx);
         let bounds = Bounds::centered(None, size(px(960.), px(720.)), cx);
         let options = WindowOptions {

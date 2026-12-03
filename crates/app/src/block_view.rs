@@ -392,6 +392,7 @@ fn render_block(
                 .into_any_element()
         }
         Block::Rule => div()
+            .flex_shrink_0()
             .h(px(1.))
             .w_full()
             .bg(rgb(slate::HAIRLINE))
@@ -425,21 +426,30 @@ fn render_block(
                 .into_any_element()
         }
         Block::Table { rows } => {
+            let row_count = rows.len();
             let row_els: Vec<AnyElement> = rows
                 .iter()
-                .map(|row| {
+                .enumerate()
+                .map(|(row_ix, row)| {
+                    let col_count = row.cells.len();
                     let cell_els: Vec<AnyElement> = row
                         .cells
                         .iter()
-                        .map(|cell| {
+                        .enumerate()
+                        .map(|(col_ix, cell)| {
                             let inner = render_blocks(&cell.blocks, selections, next_id, cx);
-                            let cell_div = div()
+                            let mut cell_div = div()
                                 .flex_1()
-                                .px_2()
-                                .py_1()
-                                .border_r_1()
-                                .border_color(rgb(slate::HAIRLINE))
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .px_3()
+                                .py_2()
                                 .children(inner);
+                            if col_ix + 1 < col_count {
+                                cell_div = cell_div.border_r_1().border_color(rgb(slate::HAIRLINE));
+                            }
                             if cell.is_header {
                                 cell_div
                                     .bg(rgb(slate::CANVAS))
@@ -450,18 +460,22 @@ fn render_block(
                             }
                         })
                         .collect();
-                    div()
+                    let mut row_div = div()
+                        .w_full()
+                        .flex_shrink_0()
                         .flex()
                         .flex_row()
-                        .border_b_1()
-                        .border_color(rgb(slate::HAIRLINE))
-                        .children(cell_els)
-                        .into_any_element()
+                        .children(cell_els);
+                    if row_ix + 1 < row_count {
+                        row_div = row_div.border_b_1().border_color(rgb(slate::HAIRLINE));
+                    }
+                    row_div.into_any_element()
                 })
                 .collect();
 
             div()
                 .w_full()
+                .flex_shrink_0()
                 .rounded(px(6.))
                 .border_1()
                 .border_color(rgb(slate::HAIRLINE))
