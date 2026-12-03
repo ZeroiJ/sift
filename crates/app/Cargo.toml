@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [build-dependencies]
-winres = "0.1"
+winres = "=0.1.12"
 
 [dependencies]
 anyhow.workspace = true
