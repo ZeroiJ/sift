@@ -8,6 +8,13 @@ All notable changes and checkpoint milestones for **Sift** (personal Gmail deskt
 - Project `README.md` with overview, requirements, setup, Gmail app-password instructions, roadmap, and security notes.
 - App icon assets (`assets/icons/sift.png`, `assets/icons/sift.ico`) and Windows executable icon embedding via `crates/app/build.rs` + `winres`.
 
+### Checkpoint 2 — GPUI Three-Pane Slate Shell (Mock Data)
+- Applied the Slate design palette onto `gpui-component`'s `Theme` (`crates/app/src/theme.rs`) with bundled Lucide mail icons (`SiftAssets`) and a `UI_FONT_FAMILY` hook for Inter.
+- Added 25 deterministic mock threads across Inbox, Unread, Starred, Sent, Drafts, All Mail, and Labels (`crates/app/src/mock.rs`), plus pure filtering/count logic and `MailStore` / `AppState` child entities (`crates/app/src/state.rs`).
+- Built the three-pane GPUI shell (`crates/app/src/views/root.rs`): 56 px sidebar rail (expandable to 220 px), resizable 360 px thread list clamped to 320–420 px (`h_resizable`), flexible reader pane, and automatic `< 900 px` collapse to list-only mode with back navigation.
+- Implemented `SidebarView`, virtualized `ThreadListView` (row anatomy, hover star/archive buttons, inline `/` search, `Empty`/`Skeleton`/`Spinner` states), `ReaderView` + refactored `block_view` (multi-message cards, sanitized HTML, remote image gate, reply placeholder), and modal `Cmd/Ctrl+K` `CommandPaletteView`.
+- Scoped keyboard shortcuts (`j`/`k`, `Enter`/`o`, `e`, `s`, `u`, `r`, `c`, `/`, `Cmd/Ctrl+K`, `Esc`) in `crates/app/src/keymap.rs` outside text inputs, and documented C2 in `docs/c2-shell.md`.
+
 ### Checkpoint 1 — `mail-core` IMAP Sync & CLI
 - Renamed desktop package/binary to `sift` (`cargo run -p sift`) and updated window title to `"Sift"`.
 - Implemented domain models (`crates/mail-core/src/model.rs`) and error classification (`crates/mail-core/src/error.rs`).

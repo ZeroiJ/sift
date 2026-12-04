@@ -6,23 +6,17 @@ use gpui_kit::base::{
 use gpui_kit::*;
 use mail_render::{Block, TextSpan};
 
-/// Slate palette tokens used across Checkpoint 0 reader rendering (§11).
-#[allow(dead_code)]
-pub mod slate {
-    pub const CANVAS: u32 = 0xFAFAF9;
-    pub const PANE: u32 = 0xFFFFFF;
-    pub const HAIRLINE: u32 = 0xEDEDEB;
-    pub const TEXT_PRIMARY: u32 = 0x1F1F1E;
-    pub const TEXT_SECONDARY: u32 = 0x6B6B69;
-    pub const TEXT_TERTIARY: u32 = 0x9A9A97;
-    pub const HOVER: u32 = 0xF3F3F1;
-    pub const ACCENT: u32 = 0x2F6FEB;
-    pub const ACCENT_TINT: u32 = 0xEAF1FD;
-}
+use crate::theme::slate;
+
+pub type StyledRuns = (
+    String,
+    Vec<(Range<usize>, HighlightStyle)>,
+    Vec<(Range<usize>, String)>,
+);
 
 /// Flattens `TextSpan` slices into plain text plus non-overlapping highlight styles
 /// and clickable link ranges suitable for GPUI `StyledText` / `InteractiveText`.
-pub fn build_styled_runs(spans: &[TextSpan]) -> (String, Vec<(Range<usize>, HighlightStyle)>, Vec<(Range<usize>, String)>) {
+pub fn build_styled_runs(spans: &[TextSpan]) -> StyledRuns {
     let mut text = String::new();
     let mut highlights = Vec::new();
     let mut links = Vec::new();
