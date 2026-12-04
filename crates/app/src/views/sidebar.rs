@@ -1,20 +1,23 @@
 use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     Window, div, prelude::FluentBuilder as _, px, transparent_black,
 };
 use gpui_kit::assets::IconName as KitIcon;
 use gpui_kit::component::{
-    Icon, Sizable as _,
+    Icon, Sizable as _, Size,
     avatar::Avatar,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    spinner::Spinner,
+    v_flex,
 };
+use mail_core::model::ThreadFilter;
 
-use crate::keymap::{ComposePlaceholder, ToggleSidebarExpand};
-use crate::mock::{MOCK_LABELS, SidebarFilter};
+use crate::keymap::{ComposePlaceholder, SyncNow, ToggleSidebarExpand};
 use crate::state::AppState;
 use crate::theme::{color, slate};
+use crate::workers::{SidebarCounts, SyncStatus};
 
 pub const RAIL_WIDTH: f32 = 56.0;
 pub const EXPANDED_SIDEBAR_WIDTH: f32 = 220.0;
@@ -30,27 +33,45 @@ impl SidebarView {
         Self { app_state }
     }
 
-    fn fixed_items(
-        counts: &crate::mock::SidebarCounts,
-    ) -> [(&'static str, KitIcon, SidebarFilter, usize); 6] {
+    fn fixed_items(counts: &SidebarCounts) -> [(&'static str, KitIcon, ThreadFilter, usize); 6] {
         [
-            ("Inbox", KitIcon::Inbox, SidebarFilter::Inbox, counts.inbox),
-            ("Unread", KitIcon::Mail, SidebarFilter::Unread, counts.unread),
-            ("Starred", KitIcon::Star, SidebarFilter::Starred, counts.starred),
-            ("Sent", KitIcon::Send, SidebarFilter::Sent, counts.sent),
+            ("Inbox", KitIcon::Inbox, ThreadFilter::Inbox, counts.inbox),
+            ("Unread", KitIcon::Mail, ThreadFilter::Unread, counts.unread),
+            ("Starred", KitIcon::Star, ThreadFilter::Starred, counts.starred),
+            ("Sent", KitIcon::Send, ThreadFilter::Sent, counts.sent),
             (
                 "Drafts",
                 KitIcon::FileText,
-                SidebarFilter::Drafts,
+                ThreadFilter::Drafts,
                 counts.drafts,
             ),
             (
                 "All Mail",
                 KitIcon::Layers,
-                SidebarFilter::AllMail,
+                ThreadFilter::AllMail,
                 counts.all_mail,
             ),
         ]
+    }
+}
+
+fn format_sync_summary(status: &SyncStatus, last_synced_at: Option<i64>) -> String {
+    match status {
+        SyncStatus::Syncing { fetched, total } if *total > 0 => {
+            format!("Syncing {fetched}/{total}...")
+        }
+        SyncStatus::Syncing { .. } => "Connecting to Gmail...".into(),
+        SyncStatus::Offline { .. } => "Offline · cached".into(),
+        SyncStatus::Error(_) => "Sync error".into(),
+        SyncStatus::Idle => match last_synced_at {
+            Some(ts) => {
+                let time = chrono::DateTime::from_timestamp(ts, 0)
+                    .map(|dt| dt.with_timezone(&chrono::Local).format("%-I:%M %p").to_string())
+                    .unwrap_or_else(|| "just now".into());
+                format!("Synced {time}")
+            }
+            None => "Ready (cache)".into(),
+        },
     }
 }
 
@@ -65,6 +86,8 @@ impl Render for SidebarView {
         });
 
         let fixed = Self::fixed_items(&sidebar.counts);
+        let sync_label = format_sync_summary(&sidebar.status, sidebar.last_synced_at);
+        let is_syncing = matches!(sidebar.status, SyncStatus::Syncing { .. });
 
         v_flex()
             .id("sidebar-pane")
@@ -77,7 +100,6 @@ impl Render for SidebarView {
             .py_2p5()
             .px(px(if expanded { 10. } else { 8. }))
             .gap_2()
-            // Top account avatar & compose trigger
             .child(
                 h_flex()
                     .w_full()
@@ -92,7 +114,7 @@ impl Render for SidebarView {
                             .child(
                                 Avatar::new()
                                     .name(sidebar.account_name.clone())
-                                    .with_size(gpui_kit::component::Size::Size(px(28.)))
+                                    .with_size(Size::Size(px(28.)))
                                     .bg(color(slate::SELECTED))
                                     .text_color(color(slate::TEXT_PRIMARY)),
                             )
@@ -119,7 +141,6 @@ impl Render for SidebarView {
                             }),
                     ),
             )
-            // Compose placeholder action
             .child(
                 Button::new("sidebar-compose")
                     .ghost()
@@ -138,12 +159,11 @@ impl Render for SidebarView {
                     .border_1()
                     .border_color(color(slate::HAIRLINE))
                     .rounded(px(6.))
-                    .tooltip("Compose draft placeholder (c)")
+                    .tooltip("Compose (unlocks in C5)")
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(ComposePlaceholder), cx);
                     }),
             )
-            // Primary mail views
             .child(
                 v_flex()
                     .w_full()
@@ -153,7 +173,7 @@ impl Render for SidebarView {
                         let app_state = self.app_state.clone();
                         render_nav_row(
                             SharedString::from(format!("nav-{label}")),
-                            label,
+                            SharedString::from(label),
                             icon,
                             count,
                             active,
@@ -161,17 +181,15 @@ impl Render for SidebarView {
                             move |_, cx| {
                                 let target = filter.clone();
                                 app_state.update(cx, |state, cx| {
-                                    state.store.select_filter(target);
+                                    state.model.select_filter(target);
                                     state.sync_children(cx);
                                 });
                             },
                         )
                     })),
             )
-            // Hairline separator before Labels section
             .child(div().w_full().h(px(1.)).my_1().bg(color(slate::HAIRLINE)))
-            // Labels section
-            .when(expanded, |this| {
+            .when(expanded && !sidebar.labels.is_empty(), |this| {
                 this.child(
                     div()
                         .px_2()
@@ -184,60 +202,88 @@ impl Render for SidebarView {
             .child(
                 v_flex()
                     .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
                     .gap_0p5()
-                    .children(MOCK_LABELS.iter().map(|&label_name| {
-                        let count = sidebar
-                            .counts
-                            .labels
-                            .iter()
-                            .find(|(name, _)| name == label_name)
-                            .map(|(_, c)| *c)
-                            .unwrap_or(0);
-                        let filter = SidebarFilter::Label(label_name.to_string());
+                    .children(sidebar.labels.iter().take(12).map(|(label_name, count)| {
+                        let filter = ThreadFilter::Label(label_name.clone());
                         let active = sidebar.active_filter == filter;
                         let app_state = self.app_state.clone();
+                        let label_shared: SharedString = label_name.clone().into();
                         render_nav_row(
                             SharedString::from(format!("label-{label_name}")),
-                            label_name,
+                            label_shared,
                             KitIcon::Tag,
-                            count,
+                            *count,
                             active,
                             expanded,
                             move |_, cx| {
                                 let target = filter.clone();
                                 app_state.update(cx, |state, cx| {
-                                    state.store.select_filter(target);
+                                    state.model.select_filter(target);
                                     state.sync_children(cx);
                                 });
                             },
                         )
                     })),
             )
-            .child(div().flex_1())
-            // Footer expand/collapse rail control
             .child(
-                Button::new("sidebar-expand-toggle")
-                    .ghost()
-                    .icon(Icon::new(KitIcon::PanelLeft).size_4())
-                    .when(expanded, |b| b.label("Collapse").w_full().justify_start())
-                    .when(!expanded, |b| b.w(px(38.)).h(px(32.)))
-                    .rounded(px(6.))
-                    .text_color(color(slate::TEXT_SECONDARY))
-                    .tooltip(if expanded {
-                        "Collapse to 56px rail"
-                    } else {
-                        "Expand sidebar labels"
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .when(expanded, |this| {
+                        this.child(
+                            div()
+                                .px_2()
+                                .text_size(px(11.))
+                                .text_color(color(slate::TEXT_TERTIARY))
+                                .truncate()
+                                .child(sync_label.clone()),
+                        )
                     })
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(ToggleSidebarExpand), cx);
-                    }),
+                    .child(
+                        Button::new("sidebar-sync")
+                            .ghost()
+                            .when(!is_syncing, |b| b.icon(Icon::new(KitIcon::RefreshCw).size_4()))
+                            .when(is_syncing, |b| {
+                                b.child(Spinner::new().with_size(Size::Small).color(color(slate::ACCENT)))
+                            })
+                            .when(expanded && !is_syncing, |b| {
+                                b.label("Sync now").w_full().justify_start()
+                            })
+                            .when(!expanded, |b| b.w(px(38.)).h(px(32.)))
+                            .rounded(px(6.))
+                            .text_color(color(slate::TEXT_SECONDARY))
+                            .tooltip(sync_label)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(SyncNow), cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("sidebar-expand-toggle")
+                            .ghost()
+                            .icon(Icon::new(KitIcon::PanelLeft).size_4())
+                            .when(expanded, |b| b.label("Collapse").w_full().justify_start())
+                            .when(!expanded, |b| b.w(px(38.)).h(px(32.)))
+                            .rounded(px(6.))
+                            .text_color(color(slate::TEXT_SECONDARY))
+                            .tooltip(if expanded {
+                                "Collapse to 56px rail"
+                            } else {
+                                "Expand sidebar labels"
+                            })
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ToggleSidebarExpand), cx);
+                            }),
+                    ),
             )
     }
 }
 
 fn render_nav_row(
     id: SharedString,
-    label: &'static str,
+    label: SharedString,
     icon: KitIcon,
     count: usize,
     active: bool,
@@ -260,8 +306,17 @@ fn render_nav_row(
         transparent_black()
     };
 
+    let nav_label = label.clone();
+    let aria_name = if count > 0 {
+        format!("{label} ({count})")
+    } else {
+        label.to_string()
+    };
+
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(aria_name)
         .relative()
         .flex()
         .items_center()
@@ -291,7 +346,7 @@ fn render_nav_row(
                             })
                             .text_color(text_color)
                             .truncate()
-                            .child(label),
+                            .child(nav_label),
                     )
                 }),
         )

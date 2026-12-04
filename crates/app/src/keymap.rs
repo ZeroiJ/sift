@@ -14,7 +14,8 @@ actions!(
         ComposePlaceholder,
         FocusSearch,
         ToggleCommandPalette,
-        ToggleLoadingPreview,
+        SyncNow,
+        RetryBodies,
         ToggleSidebarExpand,
         GoInbox,
         GoUnread,
@@ -43,7 +44,6 @@ pub fn register(cx: &mut App) {
     };
 
     cx.bind_keys([
-        // Single-key navigation & triage (scoped out of text inputs)
         KeyBinding::new("j", SelectNextThread, nav),
         KeyBinding::new("down", SelectNextThread, nav),
         KeyBinding::new("k", SelectPrevThread, nav),
@@ -56,7 +56,6 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("r", FocusReply, nav),
         KeyBinding::new("c", ComposePlaceholder, nav),
         KeyBinding::new("/", FocusSearch, nav),
-        // App-wide palette & layered escape
         KeyBinding::new(mod_k, ToggleCommandPalette, app),
         KeyBinding::new("escape", EscapeShell, app),
     ]);

@@ -10,7 +10,7 @@
 
 Sift is a personal, single-user desktop email client for Gmail. It syncs over IMAP, keeps mail locally in SQLite (with FTS5 full-text search), and renders HTML safely. The app is native and GPU-rendered with [GPUI](https://gpui.rs) via [gpui-kit](https://gpui-kit.com) — **no Electron, no bundled Chromium.**
 
-> **Status:** early. Checkpoint 0 (toolchain + rendering spike) and Checkpoint 1 (`mail-core` IMAP sync + headless CLI) are complete. The GPUI three-pane UI is next.
+> **Status:** Checkpoint 3 is complete. Sift reads locally synced Gmail caches with lazy `BODY.PEEK[]` body fetching, sanitized HTML/plain-text block rendering, global FTS5 search, and offline cache browsing. Write actions (C4), SMTP compose/send (C5), image pixel loading/Blitz (C6), and keyring settings (C7) follow next.
 
 ## Why
 
@@ -25,9 +25,9 @@ Sift is a personal, single-user desktop email client for Gmail. It syncs over IM
 |---|---|---|
 | C0 | Windows toolchain, block HTML renderer, Blitz feasibility | Done |
 | C1 | `mail-core`: SQLite schema, Gmail IMAP sync, threading, headless CLI | Done |
-| C2 | GPUI three-pane shell, Slate theme, keyboard nav | Next |
-| C3 | Real list + reader, lazy bodies, FTS search | Planned |
-| C4 | Read/star/archive/labels with optimistic undo | Planned |
+| C2 | GPUI three-pane shell, Slate theme, keyboard nav | Done |
+| C3 | Real list + reader, lazy bodies, FTS search | Done |
+| C4 | Read/star/archive/labels with optimistic undo | Next |
 | C5 | Compose / reply / forward / send (SMTP + Sent append) | Planned |
 | C6 | HTML fidelity (optional Blitz "rich view") | Planned |
 | C7 | Keychain credentials, settings, packaging | Planned |
@@ -45,16 +45,21 @@ Full spec: [BUILD_PLAN.md](BUILD_PLAN.md).
 
 ```powershell
 # Build everything
-cargo build
+cargo build --workspace
 
-# Run the app (currently the Checkpoint 0 reader spike)
+# Run the desktop app (offline from cache if credentials are unset)
+cargo run -p sift
+
+# Or run with startup IMAP sync & lazy body fetching enabled
+$env:GMAIL_USER = "you@gmail.com"
+$env:GMAIL_APP_PASSWORD = "xxxx xxxx xxxx xxxx"
 cargo run -p sift
 
 # Run tests
 cargo test --workspace
 ```
 
-### Headless Gmail sync (Checkpoint 1)
+### Headless Gmail sync CLI
 
 Set an app password and sync ~90 days of envelope metadata, then print recent threads:
 
@@ -64,7 +69,7 @@ $env:GMAIL_APP_PASSWORD = "xxxx xxxx xxxx xxxx"
 cargo run -p mail-core --bin sift-cli
 ```
 
-This creates a local database under `%LOCALAPPDATA%\sift\SiftMail\data\sift.db` by default. See [docs/c1-sync.md](docs/c1-sync.md) for details. **Never commit credentials.**
+Both `sift` and `sift-cli` share `%LOCALAPPDATA%\sift\SiftMail\data\sift.db` by default (override with `SIFT_DB_PATH`, sync window with `SIFT_SYNC_DAYS`). `sift-cli` reuses the existing local cache across runs; pass `--fresh` (or set `SIFT_CLI_FRESH=1`) to wipe and recreate the database before syncing. See [docs/c1-sync.md](docs/c1-sync.md) and [docs/c3-read-search.md](docs/c3-read-search.md) for details. **Never commit credentials.**
 
 > App password: Google Account → Security → 2-Step Verification → App passwords. Unavailable if the account uses Advanced Protection.
 
@@ -97,6 +102,8 @@ One accent, hairline dividers instead of cards, shadows only for floating menus.
 - [BUILD_PLAN.md](BUILD_PLAN.md) — authoritative specification and roadmap
 - [docs/spike.md](docs/spike.md) — Checkpoint 0 report
 - [docs/c1-sync.md](docs/c1-sync.md) — Checkpoint 1 report
+- [docs/c2-shell.md](docs/c2-shell.md) — Checkpoint 2 report
+- [docs/c3-read-search.md](docs/c3-read-search.md) — Checkpoint 3 report
 - [CHANGELOG.md](CHANGELOG.md) — notable changes
 - [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) — dependency and asset licensing
 

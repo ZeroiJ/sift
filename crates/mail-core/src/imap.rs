@@ -17,8 +17,10 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::error::MailCoreError;
-use crate::mime::parse_headers;
-use crate::model::{DiscoveredMailbox, FetchedEnvelope, MailboxRole, SelectedMailbox};
+use crate::mime::{MAX_RAW_MESSAGE_BYTES, parse_headers};
+use crate::model::{
+    DiscoveredMailbox, FetchedBody, FetchedEnvelope, MailboxRole, SelectedMailbox,
+};
 
 /// Redacted wrapper so credentials never appear in `Debug`, `Display`, or errors.
 #[derive(Clone, PartialEq, Eq)]
@@ -74,6 +76,13 @@ pub trait ImapBackend: Send {
         &mut self,
         uids: &[u32],
     ) -> BoxFuture<'_, Result<Vec<FetchedEnvelope>, MailCoreError>>;
+
+    /// Downloads full RFC 5322 message bytes via `UID FETCH ... (UID BODY.PEEK[])`.
+    /// Never uses `BODY[]` so `\Seen` flags are untouched.
+    fn fetch_bodies_raw(
+        &mut self,
+        uids: &[u32],
+    ) -> BoxFuture<'_, Result<Vec<FetchedBody>, MailCoreError>>;
 
     fn logout(&mut self) -> BoxFuture<'_, Result<(), MailCoreError>>;
 }
@@ -300,6 +309,57 @@ impl<T: AsyncRead + AsyncWrite + Unpin + fmt::Debug + Send> ImapBackend for Gmai
         })
     }
 
+    fn fetch_bodies_raw(
+        &mut self,
+        uids: &[u32],
+    ) -> BoxFuture<'_, Result<Vec<FetchedBody>, MailCoreError>> {
+        let uids = uids.to_vec();
+        Box::pin(async move {
+            if uids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let uid_set = format_uid_set(&uids);
+            let cmd = format!("UID FETCH {uid_set} (UID BODY.PEEK[])");
+
+            let tag = self
+                .session
+                .run_command(&cmd)
+                .await
+                .map_err(|e| MailCoreError::Imap(format!("raw UID BODY FETCH send failed: {e}")))?;
+
+            let mut out = Vec::with_capacity(uids.len());
+            while let Some(resp) = self
+                .session
+                .read_response()
+                .await
+                .map_err(|e| MailCoreError::Imap(format!("raw UID BODY FETCH read failed: {e}")))?
+            {
+                match resp.parsed() {
+                    Response::Done {
+                        tag: done_tag,
+                        status,
+                        outcome,
+                    } if done_tag == &tag => match status {
+                        Status::Ok => break,
+                        Status::No | Status::Bad | Status::Bye | Status::PreAuth => {
+                            return Err(MailCoreError::Imap(format!(
+                                "UID BODY FETCH failed ({status:?}): {outcome:?}"
+                            )));
+                        }
+                    },
+                    Response::Fetch(_seq, attrs) => {
+                        if let Some(body) = parse_body_fetch_attributes(attrs) {
+                            out.push(body);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            Ok(out)
+        })
+    }
+
     fn logout(&mut self) -> BoxFuture<'_, Result<(), MailCoreError>> {
         Box::pin(async move {
             self.session
@@ -421,6 +481,34 @@ fn parse_fetch_attributes(attrs: &[AttributeValue<'_>]) -> Option<FetchedEnvelop
     })
 }
 
+fn parse_body_fetch_attributes(attrs: &[AttributeValue<'_>]) -> Option<FetchedBody> {
+    let mut uid = None;
+    let mut raw_bytes: Option<&[u8]> = None;
+
+    for attr in attrs {
+        match attr {
+            AttributeValue::Uid(u) => uid = Some(*u),
+            AttributeValue::BodySection {
+                section: None,
+                data: Some(data),
+                ..
+            } => raw_bytes = Some(data.as_ref()),
+            _ => {}
+        }
+    }
+
+    let uid = uid?;
+    let bytes = raw_bytes?;
+    if bytes.len() > MAX_RAW_MESSAGE_BYTES {
+        return None;
+    }
+
+    Some(FetchedBody {
+        uid,
+        raw: bytes.to_vec(),
+    })
+}
+
 fn format_proto_address(addr: &imap_proto::Address<'_>) -> String {
     let mailbox = addr
         .mailbox
@@ -480,10 +568,8 @@ pub fn classify_mailbox_role(name: &str, attrs: &[NameAttribute<'_>]) -> Mailbox
             NameAttribute::Junk => return MailboxRole::Spam,
             NameAttribute::Flagged => return MailboxRole::Starred,
             NameAttribute::Archive => return MailboxRole::Archive,
-            NameAttribute::Extension(ext) => {
-                if ext.eq_ignore_ascii_case("\\Important") {
-                    return MailboxRole::Important;
-                }
+            NameAttribute::Extension(ext) if ext.eq_ignore_ascii_case("\\Important") => {
+                return MailboxRole::Important;
             }
             _ => {}
         }
@@ -636,8 +722,10 @@ fn decode_modified_b64_utf16(encoded: &str) -> Option<String> {
         return None;
     }
     let units: Vec<u16> = raw_bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_be_bytes(*pair))
         .collect();
     String::from_utf16(&units).ok()
 }
@@ -842,6 +930,120 @@ mod tests {
         assert_eq!(envs[0].labels, vec!["\\Inbox", "Café"]);
         assert_eq!(envs[1].gmail_thread_id, Some(888001));
         assert_eq!(envs[1].in_reply_to.as_deref(), Some("<m1@example.com>"));
+
+        client.logout().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_body_fetch_uses_peek_parses_multipart_and_enforces_size_cap() {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+
+        let multipart_body = concat!(
+            "From: Alice <alice@example.com>\r\n",
+            "To: me@gmail.com\r\n",
+            "Subject: Multipart Test\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"B1\"\r\n\r\n",
+            "--B1\r\nContent-Type: text/plain\r\n\r\nHello text\r\n",
+            "--B1\r\nContent-Type: text/html\r\n\r\n<p>Hello HTML</p>\r\n",
+            "--B1--\r\n"
+        );
+        let oversized_len = MAX_RAW_MESSAGE_BYTES + 32;
+
+        let server = tokio::spawn(async move {
+            let (read_half, mut write_half) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(read_half);
+            write_half
+                .write_all(b"* OK Gimap ready\r\n")
+                .await
+                .unwrap();
+
+            let mut line = String::new();
+            let mut saw_peek = false;
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end();
+                let mut parts = trimmed.splitn(2, ' ');
+                let tag = parts.next().unwrap();
+                let upper = parts.next().unwrap_or("").to_ascii_uppercase();
+
+                if upper.starts_with("LOGIN ") {
+                    write_half
+                        .write_all(format!("{tag} OK authed\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("CAPABILITY") {
+                    write_half
+                        .write_all(b"* CAPABILITY IMAP4rev1 X-GM-EXT-1\r\n")
+                        .await
+                        .unwrap();
+                    write_half
+                        .write_all(format!("{tag} OK Success\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("UID FETCH ") {
+                    assert!(
+                        upper.contains("BODY.PEEK[]"),
+                        "expected BODY.PEEK[], got: {trimmed}"
+                    );
+                    assert!(
+                        !upper.contains(" BODY[]"),
+                        "must never send non-PEEK BODY[]: {trimmed}"
+                    );
+                    saw_peek = true;
+
+                    let f1 = format!(
+                        "* 1 FETCH (UID 201 BODY[] {{{}}}\r\n{multipart_body})\r\n",
+                        multipart_body.len()
+                    );
+                    write_half.write_all(f1.as_bytes()).await.unwrap();
+
+                    // Send oversized message literal for UID 202 (no FLAGS / no \\Seen side effect)
+                    let header = format!("* 2 FETCH (UID 202 BODY[] {{{oversized_len}}}\r\n");
+                    write_half.write_all(header.as_bytes()).await.unwrap();
+                    let chunk = vec![b'x'; 64 * 1024];
+                    let mut remaining = oversized_len;
+                    while remaining > 0 {
+                        let step = remaining.min(chunk.len());
+                        write_half.write_all(&chunk[..step]).await.unwrap();
+                        remaining -= step;
+                    }
+                    write_half.write_all(b")\r\n").await.unwrap();
+                    write_half
+                        .write_all(format!("{tag} OK Success\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if upper.starts_with("LOGOUT") {
+                    write_half.write_all(b"* BYE\r\n").await.unwrap();
+                    write_half
+                        .write_all(format!("{tag} OK LOGOUT\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    break;
+                }
+            }
+            assert!(saw_peek);
+        });
+
+        let mut client = GmailImapClient::from_stream(
+            client_io,
+            "me@gmail.com",
+            &SecretString::new("test-pw"),
+        )
+        .await
+        .unwrap();
+
+        let bodies = client.fetch_bodies_raw(&[201, 202]).await.unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0].uid, 201);
+        let parsed = crate::mime::parse_body(&bodies[0].raw).unwrap();
+        assert_eq!(parsed.text.as_deref(), Some("Hello text"));
+        assert!(parsed.html.as_deref().unwrap_or("").contains("Hello HTML"));
 
         client.logout().await.unwrap();
         server.await.unwrap();

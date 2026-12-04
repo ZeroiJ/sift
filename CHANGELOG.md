@@ -8,6 +8,17 @@ All notable changes and checkpoint milestones for **Sift** (personal Gmail deskt
 - Project `README.md` with overview, requirements, setup, Gmail app-password instructions, roadmap, and security notes.
 - App icon assets (`assets/icons/sift.png`, `assets/icons/sift.ico`) and Windows executable icon embedding via `crates/app/build.rs` + `winres`.
 
+### Checkpoint 3 — Real Mail Reading, Lazy Bodies & Local FTS Search
+- **mail-core body sync & queries:**
+  - Added `FetchedBody`, `ThreadFilter`, `is_system_label`, and `ThreadSummary.has_attachments` / `Mailbox.raw_name` (`crates/mail-core/src/model.rs`), plus migration v2 (`mailboxes.raw_name`) and `PRAGMA busy_timeout = 5000` (`crates/mail-core/src/store.rs`).
+  - Implemented `GmailImapClient::fetch_bodies_raw` using `UID FETCH ... (UID BODY.PEEK[])` with an 8 MiB per-message size cap and `tokio::io::duplex` verification (`crates/mail-core/src/imap.rs`).
+  - Added `parse_body` MIME decoding with attachment detection, sanitized HTML preserving remote image URLs (`allow_remote_images: true`), and `scraper` plain-text fallback for HTML-only FTS indexing (`crates/mail-core/src/mime.rs`), plus `body.rs` lazy fetch orchestration.
+  - Added JSON1 `X-GM-LABELS` filtered thread queries, counts, user label listing, and BM25-ranked `search_threads`, plus `--fresh` / `SIFT_CLI_FRESH` reuse-by-default caching in `sift-cli`.
+- **Desktop app wiring (`crates/app`):**
+  - Replaced `mock.rs` with sequential SQLite worker (`sift-db`) and Tokio IMAP worker (`sift-net`) channels (`crates/app/src/workers.rs`) drained by GPUI `cx.spawn` into `AppModel` / `AppState` (`crates/app/src/state.rs`).
+  - Wired `ThreadListView`, `ReaderView`, `SidebarView`, and `CommandPaletteView` to real `ThreadSummary`/`Message` data, lazy body loading skeletons/errors/retry, remote image placeholder toggling, 200 ms debounced global FTS search, and offline cache browsing; marked C4/C5/C6/C7 actions as deferred.
+  - Added `docs/c3-read-search.md` and updated `README.md` run/CLI instructions.
+
 ### Checkpoint 2 — GPUI Three-Pane Slate Shell (Mock Data)
 - Applied the Slate design palette onto `gpui-component`'s `Theme` (`crates/app/src/theme.rs`) with bundled Lucide mail icons (`SiftAssets`) and a `UI_FONT_FAMILY` hook for Inter.
 - Added 25 deterministic mock threads across Inbox, Unread, Starred, Sent, Drafts, All Mail, and Labels (`crates/app/src/mock.rs`), plus pure filtering/count logic and `MailStore` / `AppState` child entities (`crates/app/src/state.rs`).

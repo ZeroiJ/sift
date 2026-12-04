@@ -1,3 +1,4 @@
+use chrono::{DateTime, Datelike, Local};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollStrategy,
@@ -16,10 +17,69 @@ use gpui_kit::component::{
     spinner::Spinner,
     v_flex,
 };
+use mail_core::model::ThreadSummary;
 
-use crate::keymap::{FocusSearch, MAIL_NAV_CONTEXT, ToggleLoadingPreview};
+use crate::keymap::{
+    ArchiveSelected, FocusSearch, MAIL_NAV_CONTEXT, SyncNow, ToggleStarSelected,
+};
 use crate::state::AppState;
 use crate::theme::{color, slate};
+use crate::workers::SyncStatus;
+
+/// Extracts a clean display name from a formatted address (`"Maya Lin <maya@...>"` -> `"Maya Lin"`).
+pub fn format_sender_name(participants: &[String]) -> String {
+    let Some(first) = participants.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return "Unknown".into();
+    };
+    if let Some((before, _)) = first.split_once('<') {
+        let trimmed = before.trim().trim_matches('"').trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    first.trim_matches(['<', '>']).to_string()
+}
+
+/// Ensures thread list rows always render a non-empty secondary line.
+pub fn format_snippet_line(summary: &ThreadSummary) -> String {
+    let sn = summary.snippet.trim();
+    if !sn.is_empty() {
+        return sn.to_string();
+    }
+    let subj = summary.thread.subject.trim();
+    if !subj.is_empty() {
+        return subj.to_string();
+    }
+    format_sender_name(&summary.participants)
+}
+
+/// Formats a Unix timestamp in local time ("9:41 AM", "Yesterday", "Dec 2", or "Dec 2, 2025").
+pub fn format_thread_time(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    let Some(utc) = DateTime::from_timestamp(ts, 0) else {
+        return String::new();
+    };
+    let local = utc.with_timezone(&Local);
+    let now = Local::now();
+    format_thread_time_relative(local, now)
+}
+
+fn format_thread_time_relative(local: DateTime<Local>, now: DateTime<Local>) -> String {
+    let date = local.date_naive();
+    let today = now.date_naive();
+    if date == today {
+        return local.format("%-I:%M %p").to_string().trim().to_string();
+    }
+    if today.pred_opt() == Some(date) {
+        return "Yesterday".into();
+    }
+    if local.year() == now.year() {
+        return local.format("%b %-d").to_string();
+    }
+    local.format("%b %-d, %Y").to_string()
+}
 
 pub struct ThreadListDelegate {
     app_state: Entity<AppState>,
@@ -38,12 +98,16 @@ impl ListDelegate for ThreadListDelegate {
             .read(cx)
             .thread_list
             .read(cx)
-            .visible_ids
+            .threads
             .len()
     }
 
     fn loading(&self, cx: &App) -> bool {
-        self.app_state.read(cx).thread_list.read(cx).is_loading
+        self.app_state
+            .read(cx)
+            .thread_list
+            .read(cx)
+            .initial_loading
     }
 
     fn render_loading(
@@ -84,17 +148,24 @@ impl ListDelegate for ThreadListDelegate {
         _window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> impl IntoElement {
-        let app = self.app_state.read(cx);
-        let view_title = app.store.sidebar.active_filter.title().to_string();
-        let has_query = !app.store.list.search_query.trim().is_empty();
-        let description = if has_query {
-            format!(
-                "No conversations matched \"{}\" in {}.",
-                app.store.list.search_query.trim(),
-                view_title
+        let model = &self.app_state.read(cx).model;
+        let view_title = model.sidebar.active_filter.title().to_string();
+        let query = model.list.search_query.trim().to_string();
+        let (title, description) = if !query.is_empty() {
+            (
+                "No search results".to_string(),
+                format!("No synced messages matched \"{query}\"."),
+            )
+        } else if model.account.is_none() {
+            (
+                "No mail synced yet".to_string(),
+                "Set GMAIL_USER and GMAIL_APP_PASSWORD in your environment to sync Gmail, or run: cargo run -p mail-core --bin sift-cli".to_string(),
             )
         } else {
-            format!("All caught up in {view_title}.")
+            (
+                format!("Nothing in {view_title}"),
+                format!("No cached conversations in {view_title}."),
+            )
         };
 
         div().size_full().flex().items_center().justify_center().p_4().child(
@@ -105,7 +176,7 @@ impl ListDelegate for ThreadListDelegate {
                             .with_variant(EmptyMediaVariant::Icon)
                             .child(Icon::new(KitIcon::Inbox).size_5()),
                     )
-                    .title(EmptyTitle::new().child(format!("Nothing in {view_title}")))
+                    .title(EmptyTitle::new().child(title))
                     .description(EmptyDescription::new().child(description)),
             ),
         )
@@ -126,23 +197,25 @@ impl ListDelegate for ThreadListDelegate {
         _window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
-        let app = self.app_state.read(cx);
-        let thread_id = app.store.list.visible_ids.get(ix.row).copied()?;
-        let thread = app.store.threads.iter().find(|t| t.id() == thread_id)?;
+        let model = &self.app_state.read(cx).model;
+        let summary = model.threads.get(ix.row)?;
+        let thread_id = summary.thread.id;
 
-        let is_selected = app.store.list.selected_index == Some(ix.row);
-        let unread = thread.is_unread();
-        let starred = thread.is_starred();
-        let sender = thread.primary_sender().to_string();
-        let subject = thread.summary.thread.subject.clone();
-        let snippet = thread.summary.snippet.clone();
-        let msg_count = thread.summary.message_count;
-        let has_attachments = thread.has_attachments;
-        let time_label = thread.time_label;
+        let is_selected = model.list.selected_index == Some(ix.row);
+        let unread = summary.thread.unread_count > 0;
+        let starred = summary.thread.starred;
+        let sender = format_sender_name(&summary.participants);
+        let subject = if summary.thread.subject.trim().is_empty() {
+            "(no subject)".to_string()
+        } else {
+            summary.thread.subject.clone()
+        };
+        let snippet = format_snippet_line(summary);
+        let msg_count = summary.message_count;
+        let has_attachments = summary.has_attachments;
+        let time_label = format_thread_time(summary.thread.last_message_at);
 
         let row_group: SharedString = format!("thread-row-{thread_id}").into();
-        let star_state = self.app_state.clone();
-        let archive_state = self.app_state.clone();
 
         let item = ListItem::new(("thread-item", thread_id as usize))
             .selected(is_selected)
@@ -160,7 +233,6 @@ impl ListDelegate for ThreadListDelegate {
                     .h_full()
                     .items_start()
                     .gap_2p5()
-                    // Unread indicator dot
                     .child(
                         div()
                             .w(px(6.))
@@ -170,13 +242,11 @@ impl ListDelegate for ThreadListDelegate {
                             .rounded_full()
                             .when(unread, |dot| dot.bg(color(slate::ACCENT))),
                     )
-                    // Main text block
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .gap_0p5()
-                            // Line 1: Sender + attachments + count + hover actions + time
                             .child(
                                 h_flex()
                                     .w_full()
@@ -226,7 +296,6 @@ impl ListDelegate for ThreadListDelegate {
                                             .flex_shrink_0()
                                             .items_center()
                                             .gap_1()
-                                            // Inline star/archive actions (visible on hover; star stays visible if starred)
                                             .child(
                                                 h_flex()
                                                     .items_center()
@@ -254,17 +323,10 @@ impl ListDelegate for ThreadListDelegate {
                                                                     cx.stop_propagation();
                                                                 },
                                                             )
-                                                            .on_click(move |_, _, cx| {
-                                                                star_state.update(
+                                                            .on_click(|_, window, cx| {
+                                                                window.dispatch_action(
+                                                                    Box::new(ToggleStarSelected),
                                                                     cx,
-                                                                    |state, cx| {
-                                                                        state
-                                                                            .store
-                                                                            .toggle_star_by_id(
-                                                                                thread_id,
-                                                                            );
-                                                                        state.sync_children(cx);
-                                                                    },
                                                                 );
                                                             })
                                                             .child(
@@ -299,17 +361,10 @@ impl ListDelegate for ThreadListDelegate {
                                                                     cx.stop_propagation();
                                                                 },
                                                             )
-                                                            .on_click(move |_, _, cx| {
-                                                                archive_state.update(
+                                                            .on_click(|_, window, cx| {
+                                                                window.dispatch_action(
+                                                                    Box::new(ArchiveSelected),
                                                                     cx,
-                                                                    |state, cx| {
-                                                                        state
-                                                                            .store
-                                                                            .archive_by_id(
-                                                                                thread_id,
-                                                                            );
-                                                                        state.sync_children(cx);
-                                                                    },
                                                                 );
                                                             })
                                                             .child(
@@ -329,7 +384,6 @@ impl ListDelegate for ThreadListDelegate {
                                             ),
                                     ),
                             )
-                            // Line 2: Subject
                             .child(
                                 div()
                                     .w_full()
@@ -343,7 +397,6 @@ impl ListDelegate for ThreadListDelegate {
                                     .text_color(color(slate::TEXT_PRIMARY))
                                     .child(subject),
                             )
-                            // Line 3: Muted snippet
                             .child(
                                 div()
                                     .w_full()
@@ -370,25 +423,25 @@ impl ThreadListView {
     pub fn new(app_state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let delegate = ThreadListDelegate {
             app_state: app_state.clone(),
-            selected_index: Some(IndexPath::new(0)),
+            selected_index: None,
         };
         let list_state = cx.new(|cx| ListState::new(delegate, window, cx).searchable(false));
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter conversations (/)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search all mail FTS5 (/)"));
 
         let list_sub = cx.subscribe_in(&list_state, window, {
             let app_state = app_state.clone();
             move |_, _, event: &ListEvent, _window, cx| match event {
                 ListEvent::Select(ix) => {
                     app_state.update(cx, |state, cx| {
-                        state.store.select_index(ix.row);
+                        state.model.select_index(ix.row);
                         state.sync_children(cx);
                     });
                 }
                 ListEvent::Confirm(ix) => {
                     app_state.update(cx, |state, cx| {
-                        state.store.select_index(ix.row);
-                        state.store.open_selected();
+                        state.model.select_index(ix.row);
+                        state.model.open_selected();
                         state.sync_children(cx);
                     });
                 }
@@ -402,8 +455,7 @@ impl ThreadListView {
                 if matches!(event, InputEvent::Change) {
                     let query = input.read(cx).value().to_string();
                     app_state.update(cx, |state, cx| {
-                        state.store.set_search_query(query);
-                        state.sync_children(cx);
+                        state.set_search_query_debounced(query, cx);
                     });
                 }
             }
@@ -411,6 +463,7 @@ impl ThreadListView {
 
         let thread_list_entity = app_state.read(cx).thread_list.clone();
         let state_sub = cx.observe_in(&thread_list_entity, window, |this, _, window, cx| {
+            this.sync_search_input_from_model(window, cx);
             this.sync_list_selection(window, cx);
             cx.notify();
         });
@@ -432,7 +485,7 @@ impl ThreadListView {
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, cx| {
-            state.store.list.search_open = true;
+            state.model.list.search_open = true;
             state.sync_children(cx);
         });
         self.search_input.focus_handle(cx).focus(window, cx);
@@ -448,15 +501,14 @@ impl ThreadListView {
             self.search_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.app_state.update(cx, |state, cx| {
-                state.store.set_search_query(String::new());
-                state.sync_children(cx);
+                state.set_search_query_debounced(String::new(), cx);
             });
             return true;
         }
 
-        if self.is_search_focused(window, cx) || self.app_state.read(cx).store.list.search_open {
+        if self.is_search_focused(window, cx) || self.app_state.read(cx).model.list.search_open {
             self.app_state.update(cx, |state, cx| {
-                state.store.list.search_open = false;
+                state.model.list.search_open = false;
                 state.sync_children(cx);
             });
             self.focus_list(window, cx);
@@ -466,8 +518,17 @@ impl ThreadListView {
         false
     }
 
+    fn sync_search_input_from_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model_query = self.app_state.read(cx).model.list.search_query.clone();
+        let input_query = self.search_input.read(cx).value().to_string();
+        if model_query.is_empty() && !input_query.is_empty() {
+            self.search_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
     pub fn sync_list_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected_row = self.app_state.read(cx).store.list.selected_index;
+        let selected_row = self.app_state.read(cx).model.list.selected_index;
         let target_ix = selected_row.map(IndexPath::new);
         self.list_state.update(cx, |list, cx| {
             if list.selected_index() != target_ix {
@@ -489,12 +550,21 @@ impl Focusable for ThreadListView {
 
 impl Render for ThreadListView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let app = self.app_state.read(cx);
-        let title = app.store.sidebar.active_filter.title().to_string();
-        let count = app.store.list.visible_ids.len();
-        let is_loading = app.store.list.is_loading;
-        let show_search =
-            app.store.list.search_open || !app.store.list.search_query.trim().is_empty();
+        let model = &self.app_state.read(cx).model;
+        let is_searching = !model.list.search_query.trim().is_empty();
+        let title = if is_searching {
+            format!("Search: {}", model.list.search_query.trim())
+        } else {
+            model.sidebar.active_filter.title().to_string()
+        };
+        let count = model.threads.len();
+        let is_busy = matches!(model.status, SyncStatus::Syncing { .. }) || model.list.search_loading;
+        let show_search = model.list.search_open || is_searching;
+        let status_strip: Option<(String, bool)> = match &model.status {
+            SyncStatus::Offline { reason } => Some((reason.clone(), model.list.has_credentials)),
+            SyncStatus::Error(err) => Some((format!("Sync error: {err}"), model.list.has_credentials)),
+            _ => None,
+        };
 
         let header: AnyElement = h_flex()
             .w_full()
@@ -534,17 +604,17 @@ impl Render for ThreadListView {
                 h_flex()
                     .items_center()
                     .gap_1()
-                    .when(is_loading, |row| {
+                    .when(is_busy, |row| {
                         row.child(Spinner::new().with_size(Size::Small).color(color(slate::ACCENT)))
                     })
                     .child(
-                        Button::new("list-loading-preview")
+                        Button::new("list-sync-now")
                             .ghost()
                             .small()
-                            .icon(Icon::new(KitIcon::Loader).size_3p5())
-                            .tooltip("Toggle loading skeleton preview")
+                            .icon(Icon::new(KitIcon::RefreshCw).size_3p5())
+                            .tooltip("Sync Gmail now")
                             .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(ToggleLoadingPreview), cx);
+                                window.dispatch_action(Box::new(SyncNow), cx);
                             }),
                     )
                     .child(
@@ -552,7 +622,7 @@ impl Render for ThreadListView {
                             .ghost()
                             .small()
                             .icon(Icon::new(KitIcon::Search).size_3p5())
-                            .tooltip("Filter conversations (/)")
+                            .tooltip("Search synced mail (/)")
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(FocusSearch), cx);
                             }),
@@ -565,7 +635,42 @@ impl Render for ThreadListView {
             .size_full()
             .bg(color(slate::PANE))
             .child(header)
-            // Search box lives outside MAIL_NAV_CONTEXT so typing never triggers single-key shortcuts.
+            .when_some(status_strip, |this, (msg, can_retry)| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_1p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .bg(color(slate::CANVAS))
+                        .border_b_1()
+                        .border_color(color(slate::HAIRLINE))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(color(slate::TEXT_SECONDARY))
+                                .child(msg),
+                        )
+                        .when(can_retry, |row| {
+                            row.child(
+                                Button::new("offline-retry-sync")
+                                    .ghost()
+                                    .small()
+                                    .label("Retry")
+                                    .text_color(color(slate::ACCENT))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(SyncNow), cx);
+                                    }),
+                            )
+                        }),
+                )
+            })
             .when(show_search, |this| {
                 this.child(
                     div()
@@ -596,5 +701,57 @@ impl Render for ThreadListView {
                     .key_context(MAIL_NAV_CONTEXT)
                     .child(List::new(&self.list_state).size_full()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+    use mail_core::model::{Thread, ThreadSummary};
+
+    use super::{format_sender_name, format_snippet_line, format_thread_time_relative};
+
+    #[test]
+    fn row_formatting_extracts_sender_falls_back_snippet_and_formats_dates() {
+        assert_eq!(
+            format_sender_name(&["\"Maya Lin\" <maya@linear.dev>".into()]),
+            "Maya Lin"
+        );
+        assert_eq!(format_sender_name(&["bob@acme.io".into()]), "bob@acme.io");
+        assert_eq!(format_sender_name(&[]), "Unknown");
+
+        let summary = ThreadSummary {
+            thread: Thread {
+                id: 1,
+                account_id: 1,
+                gmail_thread_id: None,
+                subject: "Roadmap".into(),
+                last_message_at: 1000,
+                unread_count: 1,
+                starred: false,
+            },
+            message_count: 1,
+            participants: vec!["Alice <a@b.c>".into()],
+            snippet: String::new(),
+            labels: vec![],
+            has_attachments: false,
+        };
+        assert_eq!(format_snippet_line(&summary), "Roadmap");
+
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 4, 15, 0, 0)
+            .unwrap();
+        let today = chrono::Local
+            .with_ymd_and_hms(2026, 12, 4, 9, 41, 0)
+            .unwrap();
+        let yest = chrono::Local
+            .with_ymd_and_hms(2026, 12, 3, 21, 0, 0)
+            .unwrap();
+        let older = chrono::Local
+            .with_ymd_and_hms(2026, 11, 18, 12, 0, 0)
+            .unwrap();
+        assert_eq!(format_thread_time_relative(today, now), "9:41 AM");
+        assert_eq!(format_thread_time_relative(yest, now), "Yesterday");
+        assert_eq!(format_thread_time_relative(older, now), "Nov 18");
     }
 }

@@ -5,6 +5,12 @@ pub enum MailCoreError {
     #[error("HTML input exceeds maximum allowed size ({actual} bytes > {limit} bytes)")]
     HtmlTooLarge { actual: usize, limit: usize },
 
+    #[error("message UID {uid} exceeds maximum allowed size ({actual} bytes > {limit} bytes)")]
+    MessageTooLarge { uid: u32, actual: usize, limit: usize },
+
+    #[error("MIME parse error: {0}")]
+    Mime(String),
+
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
 

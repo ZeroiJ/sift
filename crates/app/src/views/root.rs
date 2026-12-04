@@ -1,27 +1,28 @@
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
-    px,
+    Render, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::{
     h_flex,
     resizable::{ResizableState, h_resizable, resizable_panel},
     v_flex,
 };
+use mail_core::model::ThreadFilter;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::keymap::{
     APP_CONTEXT, ArchiveSelected, ComposePlaceholder, EscapeShell, FocusReply, FocusSearch,
-    GoAllMail, GoDrafts, GoInbox, GoSent, GoStarred, GoUnread, OpenThread, SelectNextThread,
-    SelectPrevThread, ToggleCommandPalette, ToggleLoadingPreview, ToggleSidebarExpand,
+    GoAllMail, GoDrafts, GoInbox, GoSent, GoStarred, GoUnread, OpenThread, RetryBodies,
+    SelectNextThread, SelectPrevThread, SyncNow, ToggleCommandPalette, ToggleSidebarExpand,
     ToggleStarSelected, ToggleUnreadSelected, UndoArchive,
 };
-use crate::mock::SidebarFilter;
 use crate::state::AppState;
 use crate::theme::{color, slate};
 use crate::views::command_palette::CommandPaletteView;
 use crate::views::reader::ReaderView;
 use crate::views::sidebar::SidebarView;
 use crate::views::thread_list::ThreadListView;
+use crate::workers::{AppEvent, WorkerHandles};
 
 pub const NARROW_BREAKPOINT_PX: f32 = 900.0;
 
@@ -39,8 +40,14 @@ pub struct AppRoot {
 }
 
 impl AppRoot {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let app_state = cx.new(AppState::new);
+    pub fn new(
+        workers: WorkerHandles,
+        event_rx: UnboundedReceiver<AppEvent>,
+        startup_sync_days: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let app_state = cx.new(|cx| AppState::new(workers, event_rx, startup_sync_days, cx));
         let sidebar = cx.new(|cx| SidebarView::new(app_state.clone(), cx));
         let thread_list = cx.new(|cx| ThreadListView::new(app_state.clone(), window, cx));
         let reader = cx.new(|cx| ReaderView::new(app_state.clone(), window, cx));
@@ -52,7 +59,6 @@ impl AppRoot {
         let list_entity = app_state.read(cx).thread_list.clone();
         cx.observe(&list_entity, |_, _, cx| cx.notify()).detach();
 
-        // Ensure keyboard navigation works immediately on launch without requiring an initial click.
         let initial_list = thread_list.clone();
         window.defer(cx, move |window, cx| {
             initial_list.update(cx, |view, cx| view.focus_list(window, cx));
@@ -70,12 +76,12 @@ impl AppRoot {
 
     fn switch_filter(
         &mut self,
-        filter: SidebarFilter,
+        filter: ThreadFilter,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.app_state.update(cx, |state, cx| {
-            state.store.select_filter(filter);
+            state.model.select_filter(filter);
             state.sync_children(cx);
         });
         self.thread_list
@@ -91,7 +97,7 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         self.app_state.update(cx, |state, cx| {
-            state.store.select_next();
+            state.model.select_next();
             state.sync_children(cx);
         });
         self.thread_list
@@ -105,7 +111,7 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         self.app_state.update(cx, |state, cx| {
-            state.store.select_prev();
+            state.model.select_prev();
             state.sync_children(cx);
         });
         self.thread_list
@@ -114,7 +120,7 @@ impl AppRoot {
 
     fn on_open_thread(&mut self, _: &OpenThread, window: &mut Window, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, cx| {
-            state.store.open_selected();
+            state.model.open_selected();
             state.sync_children(cx);
         });
         if is_narrow_viewport(f32::from(window.viewport_size().width)) {
@@ -125,24 +131,25 @@ impl AppRoot {
     fn on_archive_selected(
         &mut self,
         _: &ArchiveSelected,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.app_state.update(cx, |state, cx| {
-            state.store.archive_selected();
+            state.model.c4_action_placeholder("Archive");
             state.sync_children(cx);
         });
-        self.thread_list
-            .update(cx, |view, cx| view.sync_list_selection(window, cx));
     }
 
-    fn on_undo_archive(&mut self, _: &UndoArchive, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_undo_archive(
+        &mut self,
+        _: &UndoArchive,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.app_state.update(cx, |state, cx| {
-            state.store.undo_archive();
+            state.model.c4_action_placeholder("Undo archive");
             state.sync_children(cx);
         });
-        self.thread_list
-            .update(cx, |view, cx| view.sync_list_selection(window, cx));
     }
 
     fn on_toggle_star(
@@ -152,7 +159,7 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         self.app_state.update(cx, |state, cx| {
-            state.store.toggle_star_selected();
+            state.model.c4_action_placeholder("Star");
             state.sync_children(cx);
         });
     }
@@ -164,14 +171,14 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         self.app_state.update(cx, |state, cx| {
-            state.store.toggle_unread_selected();
+            state.model.c4_action_placeholder("Read / unread");
             state.sync_children(cx);
         });
     }
 
     fn on_focus_reply(&mut self, _: &FocusReply, window: &mut Window, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, cx| {
-            state.store.open_selected();
+            state.model.open_selected();
             state.sync_children(cx);
         });
         self.reader
@@ -185,14 +192,14 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         self.app_state.update(cx, |state, cx| {
-            state.store.status_banner = Some("Compose drawer unlocks in Checkpoint 5".into());
+            state.model.status_banner = Some("Compose drawer unlocks in Checkpoint 5".into());
             state.sync_children(cx);
         });
     }
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, cx| {
-            state.store.reader.narrow_showing_reader = false;
+            state.model.reader.narrow_showing_reader = false;
             state.sync_children(cx);
         });
         self.thread_list
@@ -218,22 +225,16 @@ impl AppRoot {
         }
     }
 
-    fn on_toggle_loading_preview(
-        &mut self,
-        _: &ToggleLoadingPreview,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_sync_now(&mut self, _: &SyncNow, _window: &mut Window, cx: &mut Context<Self>) {
         self.app_state.update(cx, |state, cx| {
-            state.store.list.is_loading = !state.store.list.is_loading;
-            state.store.status_banner = Some(
-                if state.store.list.is_loading {
-                    "Previewing loading skeleton state"
-                } else {
-                    "Exited loading preview"
-                }
-                .into(),
-            );
+            state.model.trigger_sync();
+            state.sync_children(cx);
+        });
+    }
+
+    fn on_retry_bodies(&mut self, _: &RetryBodies, _window: &mut Window, cx: &mut Context<Self>) {
+        self.app_state.update(cx, |state, cx| {
+            state.model.retry_selected_bodies();
             state.sync_children(cx);
         });
     }
@@ -245,33 +246,33 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         self.app_state.update(cx, |state, cx| {
-            state.store.sidebar.expanded = !state.store.sidebar.expanded;
+            state.model.sidebar.expanded = !state.model.sidebar.expanded;
             state.sync_children(cx);
         });
     }
 
     fn on_go_inbox(&mut self, _: &GoInbox, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_filter(SidebarFilter::Inbox, window, cx);
+        self.switch_filter(ThreadFilter::Inbox, window, cx);
     }
 
     fn on_go_unread(&mut self, _: &GoUnread, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_filter(SidebarFilter::Unread, window, cx);
+        self.switch_filter(ThreadFilter::Unread, window, cx);
     }
 
     fn on_go_starred(&mut self, _: &GoStarred, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_filter(SidebarFilter::Starred, window, cx);
+        self.switch_filter(ThreadFilter::Starred, window, cx);
     }
 
     fn on_go_sent(&mut self, _: &GoSent, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_filter(SidebarFilter::Sent, window, cx);
+        self.switch_filter(ThreadFilter::Sent, window, cx);
     }
 
     fn on_go_drafts(&mut self, _: &GoDrafts, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_filter(SidebarFilter::Drafts, window, cx);
+        self.switch_filter(ThreadFilter::Drafts, window, cx);
     }
 
     fn on_go_all_mail(&mut self, _: &GoAllMail, window: &mut Window, cx: &mut Context<Self>) {
-        self.switch_filter(SidebarFilter::AllMail, window, cx);
+        self.switch_filter(ThreadFilter::AllMail, window, cx);
     }
 
     fn on_escape_shell(&mut self, _: &EscapeShell, window: &mut Window, cx: &mut Context<Self>) {
@@ -294,10 +295,10 @@ impl AppRoot {
         }
 
         let reply_focused = self.reader.read(cx).is_reply_focused(window, cx);
-        let reply_open = self.app_state.read(cx).store.reader.reply_open;
+        let reply_open = self.app_state.read(cx).model.reader.reply_open;
         if reply_focused || reply_open {
             self.app_state.update(cx, |state, cx| {
-                state.store.reader.reply_open = false;
+                state.model.reader.reply_open = false;
                 state.sync_children(cx);
             });
             self.thread_list
@@ -309,12 +310,12 @@ impl AppRoot {
         let showing_reader = self
             .app_state
             .read(cx)
-            .store
+            .model
             .reader
             .narrow_showing_reader;
         if narrow && showing_reader {
             self.app_state.update(cx, |state, cx| {
-                state.store.reader.narrow_showing_reader = false;
+                state.model.reader.narrow_showing_reader = false;
                 state.sync_children(cx);
             });
             self.thread_list
@@ -322,9 +323,9 @@ impl AppRoot {
             return;
         }
 
-        if self.app_state.read(cx).store.status_banner.is_some() {
+        if self.app_state.read(cx).model.status_banner.is_some() {
             self.app_state.update(cx, |state, cx| {
-                state.store.status_banner = None;
+                state.model.status_banner = None;
                 state.sync_children(cx);
             });
         }
@@ -340,11 +341,10 @@ impl Render for AppRoot {
         let narrow_showing_reader = self
             .app_state
             .read(cx)
-            .store
+            .model
             .reader
             .narrow_showing_reader;
-        let last_archived = self.app_state.read(cx).store.last_archived_id.is_some();
-        let status_banner = self.app_state.read(cx).store.status_banner.clone();
+        let status_banner = self.app_state.read(cx).model.status_banner.clone();
 
         v_flex()
             .id("sift-root")
@@ -363,7 +363,8 @@ impl Render for AppRoot {
             .on_action(cx.listener(Self::on_compose_placeholder))
             .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_toggle_command_palette))
-            .on_action(cx.listener(Self::on_toggle_loading_preview))
+            .on_action(cx.listener(Self::on_sync_now))
+            .on_action(cx.listener(Self::on_retry_bodies))
             .on_action(cx.listener(Self::on_toggle_sidebar_expand))
             .on_action(cx.listener(Self::on_go_inbox))
             .on_action(cx.listener(Self::on_go_unread))
@@ -377,7 +378,6 @@ impl Render for AppRoot {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    // Collapse to single pane (list-only unless user opens a thread) below 900px.
                     .when(narrow, |this| {
                         this.child(
                             div()
@@ -408,7 +408,6 @@ impl Render for AppRoot {
                         )
                     }),
             )
-            // Undo / status floating pill (popover-only subtle shadow)
             .when_some(status_banner, |this, msg| {
                 this.child(
                     h_flex()
@@ -425,26 +424,9 @@ impl Render for AppRoot {
                         .text_color(color(slate::PANE))
                         .shadow_md()
                         .text_size(px(12.))
-                        .child(msg)
-                        .when(last_archived, |toast| {
-                            toast.child(
-                                div()
-                                    .id("status-undo")
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(4.))
-                                    .bg(color(slate::ACCENT))
-                                    .text_color(color(slate::PANE))
-                                    .cursor_pointer()
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(UndoArchive), cx);
-                                    })
-                                    .child("Undo"),
-                            )
-                        }),
+                        .child(msg),
                 )
             })
-            // Modal Cmd/Ctrl+K command palette overlay
             .child(self.command_palette.clone())
     }
 }

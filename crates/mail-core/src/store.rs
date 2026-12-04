@@ -8,13 +8,17 @@ use directories::ProjectDirs;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::MailCoreError;
+use crate::mime::html_to_plain_text;
 use crate::model::{
     Account, DiscoveredMailbox, FetchedEnvelope, Mailbox, MailboxRole, Message, SearchHit, Thread,
-    ThreadSummary,
+    ThreadFilter, ThreadSummary, is_system_label,
 };
 use crate::thread::{extract_message_ids, normalize_subject};
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+pub type SyncCursor = (Option<u32>, Option<u32>);
+pub type UnfetchedMessageLoc = (i64, i64, String, u32);
 
 /// Returns the standard per-user database path (`%LOCALAPPDATA%/sift/SiftMail/data/sift.db` on Windows).
 pub fn default_db_path() -> Result<PathBuf, MailCoreError> {
@@ -48,7 +52,7 @@ impl MailStore {
     }
 
     fn init(conn: Connection, enable_wal: bool) -> Result<Self, MailCoreError> {
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
         if enable_wal {
             conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         }
@@ -203,13 +207,49 @@ impl MailStore {
                 ",
             )?;
             tx.execute(
-                "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?1)",
+                params![Utc::now().timestamp()],
+            )?;
+            tx.commit()?;
+        }
+
+        if current < 2 {
+            let tx = self.conn.transaction()?;
+            let has_raw_name = {
+                let mut stmt = tx.prepare("PRAGMA table_info(mailboxes)")?;
+                let mut cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                cols.any(|r| r.is_ok_and(|name| name == "raw_name"))
+            };
+            if !has_raw_name {
+                tx.execute_batch("ALTER TABLE mailboxes ADD COLUMN raw_name TEXT;")?;
+            }
+            tx.execute_batch("UPDATE mailboxes SET raw_name = name WHERE raw_name IS NULL;")?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
                 params![CURRENT_SCHEMA_VERSION, Utc::now().timestamp()],
             )?;
             tx.commit()?;
         }
 
         Ok(())
+    }
+
+    pub fn first_account(&self) -> Result<Option<Account>, MailCoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, email, display_name, created_at FROM accounts ORDER BY id ASC LIMIT 1",
+                [],
+                |row| {
+                    Ok(Account {
+                        id: row.get(0)?,
+                        email: row.get(1)?,
+                        display_name: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn upsert_account(
@@ -257,14 +297,16 @@ impl MailStore {
         let tx = self.conn.transaction()?;
         for mb in discovered {
             tx.execute(
-                "INSERT INTO mailboxes(account_id, name, delimiter, role)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO mailboxes(account_id, name, raw_name, delimiter, role)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(account_id, name) DO UPDATE SET
+                   raw_name = excluded.raw_name,
                    delimiter = COALESCE(excluded.delimiter, mailboxes.delimiter),
                    role = excluded.role",
                 params![
                     account_id,
                     mb.display_name,
+                    mb.raw_name,
                     mb.delimiter.as_deref(),
                     mb.role.as_str()
                 ],
@@ -276,20 +318,21 @@ impl MailStore {
 
     pub fn list_mailboxes(&self, account_id: i64) -> Result<Vec<Mailbox>, MailCoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, account_id, name, delimiter, role, uidvalidity, uidnext, last_synced_at
+            "SELECT id, account_id, name, COALESCE(raw_name, name), delimiter, role, uidvalidity, uidnext, last_synced_at
              FROM mailboxes WHERE account_id = ?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![account_id], |row| {
-            let role_str: Option<String> = row.get(4)?;
+            let role_str: Option<String> = row.get(5)?;
             Ok(Mailbox {
                 id: row.get(0)?,
                 account_id: row.get(1)?,
                 name: row.get(2)?,
-                delimiter: row.get(3)?,
+                raw_name: row.get(3)?,
+                delimiter: row.get(4)?,
                 role: MailboxRole::from_db(role_str.as_deref().unwrap_or("label")),
-                uidvalidity: row.get::<_, Option<i64>>(5)?.map(|v| v as u32),
-                uidnext: row.get::<_, Option<i64>>(6)?.map(|v| v as u32),
-                last_synced_at: row.get(7)?,
+                uidvalidity: row.get::<_, Option<i64>>(6)?.map(|v| v as u32),
+                uidnext: row.get::<_, Option<i64>>(7)?.map(|v| v as u32),
+                last_synced_at: row.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -299,7 +342,7 @@ impl MailStore {
         &self,
         account_id: i64,
         mailbox_id: i64,
-    ) -> Result<Option<(Option<u32>, Option<u32>)>, MailCoreError> {
+    ) -> Result<Option<SyncCursor>, MailCoreError> {
         self.conn
             .query_row(
                 "SELECT uidvalidity, last_uid FROM sync_state
@@ -611,38 +654,248 @@ impl MailStore {
         Ok(())
     }
 
+    pub fn update_message_body(
+        &self,
+        account_id: i64,
+        mailbox_id: i64,
+        uid: u32,
+        text: Option<&str>,
+        html: Option<&str>,
+        has_attachments: bool,
+    ) -> Result<bool, MailCoreError> {
+        let snippet = make_snippet(text, html);
+        let changed = self.conn.execute(
+            "UPDATE messages
+             SET body_text = ?1,
+                 body_html = ?2,
+                 has_attachments = ?3,
+                 body_fetched = 1,
+                 snippet = CASE WHEN ?4 != '' THEN ?4 ELSE snippet END
+             WHERE account_id = ?5 AND mailbox_id = ?6 AND uid = ?7",
+            params![
+                text,
+                html,
+                if has_attachments { 1i64 } else { 0i64 },
+                snippet,
+                account_id,
+                mailbox_id,
+                uid as i64,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn get_message_uid_row(
+        &self,
+        account_id: i64,
+        mailbox_id: i64,
+        uid: u32,
+    ) -> Result<Option<UnfetchedMessageLoc>, MailCoreError> {
+        self.conn
+            .query_row(
+                "SELECT m.id, mb.id, COALESCE(mb.raw_name, mb.name), m.uid
+                 FROM messages m
+                 JOIN mailboxes mb ON mb.id = m.mailbox_id
+                 WHERE m.account_id = ?1 AND m.mailbox_id = ?2 AND m.uid = ?3",
+                params![account_id, mailbox_id, uid as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)? as u32,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_thread_unfetched(
+        &self,
+        thread_id: i64,
+    ) -> Result<Vec<UnfetchedMessageLoc>, MailCoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, mb.id, COALESCE(mb.raw_name, mb.name), m.uid
+             FROM messages m
+             JOIN mailboxes mb ON mb.id = m.mailbox_id
+             WHERE m.thread_id = ?1 AND m.body_fetched = 0 AND m.uid IS NOT NULL
+             ORDER BY COALESCE(m.internal_date, m.sent_at, 0) ASC, m.id ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)? as u32,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn list_threads(
         &self,
         account_id: i64,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<ThreadSummary>, MailCoreError> {
-        let mut stmt = self.conn.prepare(
+        self.list_threads_filtered(account_id, &ThreadFilter::AllMail, limit, offset)
+    }
+
+    pub fn list_threads_filtered(
+        &self,
+        account_id: i64,
+        filter: &ThreadFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ThreadSummary>, MailCoreError> {
+        let (predicate, extra_label) = filter_predicate(filter, "?4");
+        let sql = format!(
             "SELECT t.id, t.account_id, t.gmail_thread_id, COALESCE(t.subject, ''),
                     COALESCE(t.last_message_at, 0), t.unread_count, t.starred
              FROM threads t
-             WHERE t.account_id = ?1
+             WHERE t.account_id = ?1 {predicate}
              ORDER BY t.last_message_at DESC, t.id DESC
-             LIMIT ?2 OFFSET ?3",
+             LIMIT ?2 OFFSET ?3"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mapper = |row: &rusqlite::Row<'_>| {
+            Ok(Thread {
+                id: row.get(0)?,
+                account_id: row.get(1)?,
+                gmail_thread_id: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                subject: row.get(3)?,
+                last_message_at: row.get(4)?,
+                unread_count: row.get::<_, i64>(5)? as u32,
+                starred: row.get::<_, i64>(6)? != 0,
+            })
+        };
+        let thread_rows = match extra_label {
+            Some(label) => stmt
+                .query_map(
+                    params![account_id, limit as i64, offset as i64, label],
+                    mapper,
+                )?
+                .collect::<Result<Vec<_>, _>>()?,
+            None => stmt
+                .query_map(params![account_id, limit as i64, offset as i64], mapper)?
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        self.summarize_threads(thread_rows)
+    }
+
+    pub fn count_threads(
+        &self,
+        account_id: i64,
+        filter: &ThreadFilter,
+    ) -> Result<usize, MailCoreError> {
+        let (predicate, extra_label) = filter_predicate(filter, "?2");
+        let sql = format!("SELECT COUNT(*) FROM threads t WHERE t.account_id = ?1 {predicate}");
+        let count: i64 = match extra_label {
+            Some(label) => self
+                .conn
+                .query_row(&sql, params![account_id, label], |row| row.get(0))?,
+            None => self
+                .conn
+                .query_row(&sql, params![account_id], |row| row.get(0))?,
+        };
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn list_user_labels(&self, account_id: i64) -> Result<Vec<(String, usize)>, MailCoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT j.value, COUNT(DISTINCT m.thread_id) AS cnt
+             FROM messages m, json_each(COALESCE(m.labels, '[]')) j
+             WHERE m.account_id = ?1 AND m.thread_id IS NOT NULL
+             GROUP BY j.value
+             ORDER BY cnt DESC, j.value ASC",
         )?;
-        let thread_rows = stmt
-            .query_map(params![account_id, limit as i64, offset as i64], |row| {
-                Ok(Thread {
-                    id: row.get(0)?,
-                    account_id: row.get(1)?,
-                    gmail_thread_id: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
-                    subject: row.get(3)?,
-                    last_message_at: row.get(4)?,
-                    unread_count: row.get::<_, i64>(5)? as u32,
-                    starred: row.get::<_, i64>(6)? != 0,
-                })
+        let rows = stmt.query_map(params![account_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (label, count) = item?;
+            if !is_system_label(&label) {
+                out.push((label, count));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Global FTS5 search over all synced mail in `account_id`, deduplicated per thread and
+    /// ordered by best `bm25` relevance then latest activity.
+    pub fn search_threads(
+        &self,
+        account_id: i64,
+        raw_query: &str,
+        limit: usize,
+    ) -> Result<Vec<ThreadSummary>, MailCoreError> {
+        let Some(fts_query) = sanitize_fts_query(raw_query) else {
+            return Ok(Vec::new());
+        };
+        let fetch_rows = (limit.saturating_mul(4)).max(limit).max(32);
+        let mut stmt = self.conn.prepare(
+            "SELECT m.thread_id
+             FROM messages_fts
+             JOIN messages m ON m.id = messages_fts.rowid
+             WHERE messages_fts MATCH ?1 AND m.account_id = ?2 AND m.thread_id IS NOT NULL
+             ORDER BY bm25(messages_fts) ASC, COALESCE(m.internal_date, m.sent_at, 0) DESC
+             LIMIT ?3",
+        )?;
+        let hit_thread_ids: Vec<i64> = stmt
+            .query_map(params![fts_query, account_id, fetch_rows as i64], |row| {
+                row.get::<_, i64>(0)
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
 
+        let mut seen = HashSet::new();
+        let mut ordered_ids = Vec::new();
+        for tid in hit_thread_ids {
+            if seen.insert(tid) {
+                ordered_ids.push(tid);
+                if ordered_ids.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        let mut thread_rows = Vec::with_capacity(ordered_ids.len());
+        for tid in ordered_ids {
+            if let Some(thread) = self
+                .conn
+                .query_row(
+                    "SELECT id, account_id, gmail_thread_id, COALESCE(subject, ''),
+                            COALESCE(last_message_at, 0), unread_count, starred
+                     FROM threads WHERE id = ?1",
+                    params![tid],
+                    |row| {
+                        Ok(Thread {
+                            id: row.get(0)?,
+                            account_id: row.get(1)?,
+                            gmail_thread_id: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
+                            subject: row.get(3)?,
+                            last_message_at: row.get(4)?,
+                            unread_count: row.get::<_, i64>(5)? as u32,
+                            starred: row.get::<_, i64>(6)? != 0,
+                        })
+                    },
+                )
+                .optional()?
+            {
+                thread_rows.push(thread);
+            }
+        }
+        self.summarize_threads(thread_rows)
+    }
+
+    fn summarize_threads(&self, thread_rows: Vec<Thread>) -> Result<Vec<ThreadSummary>, MailCoreError> {
         let mut summaries = Vec::with_capacity(thread_rows.len());
         for thread in thread_rows {
             let msgs = self.list_thread_messages(thread.id)?;
             let message_count = msgs.len() as u32;
+            let has_attachments = msgs.iter().any(|m| m.has_attachments);
             let mut participants = Vec::new();
             let mut labels_set = HashSet::new();
             let mut snippet = String::new();
@@ -659,6 +912,10 @@ impl MailStore {
                     && !sn.is_empty()
                 {
                     snippet = sn.clone();
+                } else if let Some(body) = &m.body_text
+                    && !body.trim().is_empty()
+                {
+                    snippet = make_snippet(Some(body), None);
                 }
             }
             let mut labels: Vec<String> = labels_set.into_iter().collect();
@@ -669,6 +926,7 @@ impl MailStore {
                 participants,
                 snippet,
                 labels,
+                has_attachments,
             });
         }
         Ok(summaries)
@@ -758,6 +1016,57 @@ fn decode_json_vec(raw: Option<String>) -> Vec<String> {
     raw.as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default()
+}
+
+fn filter_predicate<'a>(filter: &'a ThreadFilter, label_param: &str) -> (String, Option<&'a str>) {
+    match filter {
+        ThreadFilter::Inbox => (
+            "AND EXISTS (SELECT 1 FROM messages m, json_each(COALESCE(m.labels, '[]')) j \
+             WHERE m.thread_id = t.id AND lower(j.value) = '\\inbox')"
+                .into(),
+            None,
+        ),
+        ThreadFilter::Sent => (
+            "AND EXISTS (SELECT 1 FROM messages m, json_each(COALESCE(m.labels, '[]')) j \
+             WHERE m.thread_id = t.id AND lower(j.value) = '\\sent')"
+                .into(),
+            None,
+        ),
+        ThreadFilter::Drafts => (
+            "AND EXISTS (SELECT 1 FROM messages m, json_each(COALESCE(m.labels, '[]')) j \
+             WHERE m.thread_id = t.id AND lower(j.value) IN ('\\draft', '\\drafts'))"
+                .into(),
+            None,
+        ),
+        ThreadFilter::Unread => ("AND t.unread_count > 0".into(), None),
+        ThreadFilter::Starred => ("AND t.starred != 0".into(), None),
+        ThreadFilter::AllMail => (String::new(), None),
+        ThreadFilter::Label(name) => (
+            format!(
+                "AND EXISTS (SELECT 1 FROM messages m, json_each(COALESCE(m.labels, '[]')) j \
+                 WHERE m.thread_id = t.id AND j.value = {label_param})"
+            ),
+            Some(name.as_str()),
+        ),
+    }
+}
+
+/// Builds a concise ~160-character single-line preview snippet from message text or sanitized HTML.
+pub fn make_snippet(text: Option<&str>, html: Option<&str>) -> String {
+    let raw = match text.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => t.to_string(),
+        None => html.map(html_to_plain_text).unwrap_or_default(),
+    };
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    let mut chars = collapsed.chars();
+    for ch in chars.by_ref().take(160) {
+        out.push(ch);
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 /// Converts user search text into a safe FTS5 query (quoting special chars like `@`, `+`, `-`, `:`).
@@ -884,5 +1193,138 @@ mod tests {
         store.reset_mailbox_sync_state(acc.id, mb_id, 42).unwrap();
         assert!(store.list_threads(acc.id, 50, 0).unwrap().is_empty());
         assert!(store.search_messages(acc.id, "Roadmap", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_v2_filters_labels_body_update_and_thread_search_work() {
+        // Simulate a v1 database lacking `mailboxes.raw_name` to verify sequential idempotent v2 upgrade.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, display_name TEXT, created_at INTEGER NOT NULL);
+             CREATE TABLE mailboxes (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, delimiter TEXT, role TEXT, uidvalidity INTEGER, uidnext INTEGER, last_synced_at INTEGER, UNIQUE(account_id, name));
+             CREATE TABLE threads (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, gmail_thread_id INTEGER, subject TEXT, last_message_at INTEGER, unread_count INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, UNIQUE(account_id, gmail_thread_id));
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, thread_id INTEGER, mailbox_id INTEGER, uid INTEGER, gmail_msg_id INTEGER, gmail_thread_id INTEGER, message_id TEXT, in_reply_to TEXT, references_hdr TEXT, from_addr TEXT, to_addrs TEXT, cc_addrs TEXT, bcc_addrs TEXT, subject TEXT, sent_at INTEGER, internal_date INTEGER, snippet TEXT, flags TEXT, labels TEXT, has_attachments INTEGER NOT NULL DEFAULT 0, body_fetched INTEGER NOT NULL DEFAULT 0, body_text TEXT, body_html TEXT, raw_path TEXT, UNIQUE(account_id, mailbox_id, uid));
+             CREATE VIRTUAL TABLE messages_fts USING fts5(subject, from_addr, to_addrs, body_text, content='messages', content_rowid='id');
+             CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN INSERT INTO messages_fts(rowid, subject, from_addr, to_addrs, body_text) VALUES (new.id, COALESCE(new.subject,''), COALESCE(new.from_addr,''), COALESCE(new.to_addrs,''), COALESCE(new.body_text,'')); END;
+             CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, subject, from_addr, to_addrs, body_text) VALUES ('delete', old.id, COALESCE(old.subject,''), COALESCE(old.from_addr,''), COALESCE(old.to_addrs,''), COALESCE(old.body_text,'')); INSERT INTO messages_fts(rowid, subject, from_addr, to_addrs, body_text) VALUES (new.id, COALESCE(new.subject,''), COALESCE(new.from_addr,''), COALESCE(new.to_addrs,''), COALESCE(new.body_text,'')); END;
+             CREATE TABLE sync_state (account_id INTEGER NOT NULL, mailbox_id INTEGER NOT NULL, uidvalidity INTEGER, last_uid INTEGER, PRIMARY KEY (account_id, mailbox_id));
+             INSERT INTO schema_migrations(version, applied_at) VALUES (1, 100);
+             INSERT INTO accounts(id, email, created_at) VALUES (1, 'user@gmail.com', 100);
+             INSERT INTO mailboxes(id, account_id, name, role) VALUES (1, 1, 'INBOX', 'inbox');",
+        )
+        .unwrap();
+        let mut store = MailStore::init(conn, false).unwrap();
+        store.migrate().unwrap();
+
+        let acc = store.first_account().unwrap().unwrap();
+        assert_eq!(acc.email, "user@gmail.com");
+
+        let mbs = store
+            .upsert_mailboxes(
+                acc.id,
+                &[DiscoveredMailbox {
+                    raw_name: "Caf&AOk-".into(),
+                    display_name: "Café".into(),
+                    delimiter: Some("/".into()),
+                    role: MailboxRole::Label,
+                    selectable: true,
+                }],
+            )
+            .unwrap();
+        let cafe_mb = mbs.iter().find(|m| m.name == "Café").unwrap();
+        assert_eq!(cafe_mb.raw_name, "Caf&AOk-");
+
+        let all_mb = store
+            .upsert_mailboxes(
+                acc.id,
+                &[DiscoveredMailbox {
+                    raw_name: "[Gmail]/All Mail".into(),
+                    display_name: "[Gmail]/All Mail".into(),
+                    delimiter: Some("/".into()),
+                    role: MailboxRole::All,
+                    selectable: true,
+                }],
+            )
+            .unwrap()
+            .into_iter()
+            .find(|m| m.role == MailboxRole::All)
+            .unwrap();
+
+        let mut e1 = env(1, Some(5001), "Launch Checklist", "maya@acme.io", 100, &[]);
+        e1.labels = vec!["\\Inbox".into(), "Engineering".into()];
+        let mut e2 = env(2, Some(5001), "Re: Launch Checklist", "me@gmail.com", 200, &["\\Seen"]);
+        e2.labels = vec!["\\Sent".into(), "Engineering".into()];
+        let mut e3 = env(3, Some(5002), "Flight Receipt", "ana@airline.jp", 300, &["\\Seen", "\\Flagged"]);
+        e3.labels = vec!["\\Starred".into(), "Travel".into()];
+        let mut e4 = env(4, Some(5003), "WIP Note", "me@gmail.com", 400, &["\\Seen"]);
+        e4.labels = vec!["\\Draft".into()];
+
+        store
+            .upsert_envelopes(acc.id, all_mb.id, &[e1, e2, e3, e4])
+            .unwrap();
+
+        assert_eq!(store.count_threads(acc.id, &ThreadFilter::AllMail).unwrap(), 3);
+        assert_eq!(store.count_threads(acc.id, &ThreadFilter::Inbox).unwrap(), 1);
+        assert_eq!(store.count_threads(acc.id, &ThreadFilter::Sent).unwrap(), 1);
+        assert_eq!(store.count_threads(acc.id, &ThreadFilter::Drafts).unwrap(), 1);
+        assert_eq!(store.count_threads(acc.id, &ThreadFilter::Unread).unwrap(), 1);
+        assert_eq!(store.count_threads(acc.id, &ThreadFilter::Starred).unwrap(), 1);
+        assert_eq!(
+            store
+                .count_threads(acc.id, &ThreadFilter::Label("Engineering".into()))
+                .unwrap(),
+            1
+        );
+
+        let user_labels = store.list_user_labels(acc.id).unwrap();
+        assert_eq!(
+            user_labels,
+            vec![("Engineering".to_string(), 1), ("Travel".to_string(), 1)]
+        );
+
+        // Lazy body update populates snippet, has_attachments, and FTS body index
+        let unfetched = store
+            .list_thread_unfetched(
+                store
+                    .list_threads_filtered(acc.id, &ThreadFilter::Inbox, 10, 0)
+                    .unwrap()[0]
+                    .thread
+                    .id,
+            )
+            .unwrap();
+        assert_eq!(unfetched.len(), 2);
+
+        let updated = store
+            .update_message_body(
+                acc.id,
+                all_mb.id,
+                1,
+                Some("BodySecretPhrase launch LaunchChecklist ready."),
+                Some("<p>BodySecretPhrase</p>"),
+                true,
+            )
+            .unwrap();
+        assert!(updated);
+        let got = store.get_message_uid_row(acc.id, all_mb.id, 1).unwrap();
+        assert!(got.is_some());
+
+        // Add second match inside the same thread (UID 2) to verify thread deduplication & ranking
+        store
+            .update_message_body(
+                acc.id,
+                all_mb.id,
+                2,
+                Some("BodySecretPhrase confirmed"),
+                None,
+                false,
+            )
+            .unwrap();
+
+        let hits = store.search_threads(acc.id, "BodySecretPhrase", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].thread.subject, "Launch Checklist");
+        assert!(hits[0].has_attachments);
+        assert!(hits[0].snippet.contains("BodySecretPhrase"));
     }
 }

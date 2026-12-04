@@ -47,11 +47,7 @@ pub async fn sync_account<B: ImapBackend>(
         .cloned()
         .ok_or_else(|| MailCoreError::MailboxNotFound("no INBOX or All Mail mailbox".into()))?;
 
-    let raw_select_name = discovered
-        .iter()
-        .find(|d| d.display_name == primary_mb.name)
-        .map(|d| d.raw_name.as_str())
-        .unwrap_or(primary_mb.name.as_str());
+    let raw_select_name = primary_mb.raw_name.as_str();
 
     let selected = retry_imap!(imap.select_mailbox(raw_select_name))?;
     let prev_state = store.get_sync_state(account.id, primary_mb.id)?;
@@ -130,7 +126,7 @@ pub fn backoff_delay(attempt: u32) -> Duration {
 mod tests {
     use super::*;
     use crate::imap::BoxFuture;
-    use crate::model::{DiscoveredMailbox, FetchedEnvelope, SelectedMailbox};
+    use crate::model::{DiscoveredMailbox, FetchedBody, FetchedEnvelope, SelectedMailbox};
 
     struct MockImap {
         uidvalidity: u32,
@@ -210,6 +206,13 @@ mod tests {
                 .cloned()
                 .collect();
             Box::pin(async move { Ok(out) })
+        }
+
+        fn fetch_bodies_raw(
+            &mut self,
+            _uids: &[u32],
+        ) -> BoxFuture<'_, Result<Vec<FetchedBody>, MailCoreError>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
 
         fn logout(&mut self) -> BoxFuture<'_, Result<(), MailCoreError>> {

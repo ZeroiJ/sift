@@ -9,8 +9,10 @@ winres = "=0.1.12"
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 gpui-kit.workspace = true
 mail-core.workspace = true
 mail-render.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

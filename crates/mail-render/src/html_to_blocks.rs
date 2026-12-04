@@ -559,11 +559,11 @@ fn is_block_tag(tag: &str) -> bool {
     )
 }
 
-fn push_br(spans: &mut Vec<TextSpan>) {
-    if let Some(last) = spans.last_mut() {
-        if !last.text.ends_with('\n') {
-            last.text.push('\n');
-        }
+fn push_br(spans: &mut [TextSpan]) {
+    if let Some(last) = spans.last_mut()
+        && !last.text.ends_with('\n')
+    {
+        last.text.push('\n');
     }
 }
 

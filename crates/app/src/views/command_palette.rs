@@ -10,8 +10,8 @@ use gpui_kit::component::{
 
 use crate::keymap::{
     ArchiveSelected, ComposePlaceholder, FocusReply, FocusSearch, GoAllMail, GoDrafts, GoInbox,
-    GoSent, GoStarred, GoUnread, SelectNextThread, SelectPrevThread, ToggleLoadingPreview,
-    ToggleSidebarExpand, ToggleStarSelected, ToggleUnreadSelected, UndoArchive,
+    GoSent, GoStarred, GoUnread, SelectNextThread, SelectPrevThread, SyncNow, ToggleSidebarExpand,
+    ToggleStarSelected, ToggleUnreadSelected,
 };
 use crate::state::AppState;
 use crate::theme::{color, slate};
@@ -108,48 +108,20 @@ impl Render for CommandPaletteView {
                             })
                             .group(
                                 CommandGroup::new()
-                                    .label("Message Actions")
+                                    .label("Sync & Search")
                                     .item(
                                         CommandItem::new()
-                                            .label("Archive conversation")
-                                            .icon(Icon::new(KitIcon::Archive).size_4())
-                                            .keywords(["archive", "done", "e"])
-                                            .action(Box::new(ArchiveSelected)),
+                                            .label("Sync mailbox now")
+                                            .icon(Icon::new(KitIcon::RefreshCw).size_4())
+                                            .keywords(["sync", "refresh", "imap"])
+                                            .action(Box::new(SyncNow)),
                                     )
                                     .item(
                                         CommandItem::new()
-                                            .label("Undo last archive")
-                                            .icon(Icon::new(KitIcon::Inbox).size_4())
-                                            .keywords(["restore", "unarchive"])
-                                            .action(Box::new(UndoArchive)),
-                                    )
-                                    .item(
-                                        CommandItem::new()
-                                            .label("Toggle star")
-                                            .icon(Icon::new(KitIcon::Star).size_4())
-                                            .keywords(["favorite", "star", "s"])
-                                            .action(Box::new(ToggleStarSelected)),
-                                    )
-                                    .item(
-                                        CommandItem::new()
-                                            .label("Toggle read / unread")
-                                            .icon(Icon::new(KitIcon::Mail).size_4())
-                                            .keywords(["unread", "mark", "u"])
-                                            .action(Box::new(ToggleUnreadSelected)),
-                                    )
-                                    .item(
-                                        CommandItem::new()
-                                            .label("Reply to conversation")
-                                            .icon(Icon::new(KitIcon::Reply).size_4())
-                                            .keywords(["reply", "respond", "r"])
-                                            .action(Box::new(FocusReply)),
-                                    )
-                                    .item(
-                                        CommandItem::new()
-                                            .label("Compose draft placeholder")
-                                            .icon(Icon::new(KitIcon::SquarePen).size_4())
-                                            .keywords(["new", "compose", "c"])
-                                            .action(Box::new(ComposePlaceholder)),
+                                            .label("Search all mail (FTS5)")
+                                            .icon(Icon::new(KitIcon::Search).size_4())
+                                            .keywords(["search", "find", "/"])
+                                            .action(Box::new(FocusSearch)),
                                     ),
                             )
                             .group(
@@ -193,13 +165,6 @@ impl Render for CommandPaletteView {
                                     )
                                     .item(
                                         CommandItem::new()
-                                            .label("Filter conversations")
-                                            .icon(Icon::new(KitIcon::Search).size_4())
-                                            .keywords(["search", "/"])
-                                            .action(Box::new(FocusSearch)),
-                                    )
-                                    .item(
-                                        CommandItem::new()
                                             .label("Next conversation")
                                             .icon(Icon::new(KitIcon::ArrowDown).size_4())
                                             .action(Box::new(SelectNextThread)),
@@ -213,19 +178,45 @@ impl Render for CommandPaletteView {
                             )
                             .group(
                                 CommandGroup::new()
-                                    .label("Shell")
+                                    .label("Placeholders (C4 / C5)")
                                     .item(
                                         CommandItem::new()
-                                            .label("Toggle expanded sidebar labels")
-                                            .icon(Icon::new(KitIcon::PanelLeft).size_4())
-                                            .action(Box::new(ToggleSidebarExpand)),
+                                            .label("Archive conversation (C4)")
+                                            .icon(Icon::new(KitIcon::Archive).size_4())
+                                            .action(Box::new(ArchiveSelected)),
                                     )
                                     .item(
                                         CommandItem::new()
-                                            .label("Toggle loading skeleton preview")
-                                            .icon(Icon::new(KitIcon::Loader).size_4())
-                                            .action(Box::new(ToggleLoadingPreview)),
+                                            .label("Toggle star (C4)")
+                                            .icon(Icon::new(KitIcon::Star).size_4())
+                                            .action(Box::new(ToggleStarSelected)),
+                                    )
+                                    .item(
+                                        CommandItem::new()
+                                            .label("Toggle read / unread (C4)")
+                                            .icon(Icon::new(KitIcon::Mail).size_4())
+                                            .action(Box::new(ToggleUnreadSelected)),
+                                    )
+                                    .item(
+                                        CommandItem::new()
+                                            .label("Reply placeholder (C5)")
+                                            .icon(Icon::new(KitIcon::Reply).size_4())
+                                            .action(Box::new(FocusReply)),
+                                    )
+                                    .item(
+                                        CommandItem::new()
+                                            .label("Compose draft placeholder (C5)")
+                                            .icon(Icon::new(KitIcon::SquarePen).size_4())
+                                            .action(Box::new(ComposePlaceholder)),
                                     ),
+                            )
+                            .group(
+                                CommandGroup::new().label("Layout").item(
+                                    CommandItem::new()
+                                        .label("Toggle expanded sidebar")
+                                        .icon(Icon::new(KitIcon::PanelLeft).size_4())
+                                        .action(Box::new(ToggleSidebarExpand)),
+                                ),
                             ),
                     ),
             )

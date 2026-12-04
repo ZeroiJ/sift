@@ -1,5 +1,6 @@
 //! Core mail logic (headless, UI-free).
 
+pub mod body;
 pub mod error;
 pub mod imap;
 pub mod mime;

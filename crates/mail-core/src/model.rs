@@ -76,8 +76,10 @@ pub struct Account {
 pub struct Mailbox {
     pub id: i64,
     pub account_id: i64,
-    /// Decoded display/IMAP name (e.g., `INBOX`, `[Gmail]/All Mail`).
+    /// Decoded display/IMAP name (e.g., `INBOX`, `[Gmail]/All Mail`, `Café`).
     pub name: String,
+    /// Raw wire IMAP mailbox name used in `SELECT` (e.g., Modified UTF-7).
+    pub raw_name: String,
     pub delimiter: Option<String>,
     pub role: MailboxRole,
     pub uidvalidity: Option<u32>,
@@ -122,6 +124,57 @@ pub struct ThreadSummary {
     pub participants: Vec<String>,
     pub snippet: String,
     pub labels: Vec<String>,
+    pub has_attachments: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedBody {
+    pub uid: u32,
+    pub raw: Vec<u8>,
+}
+
+/// Mailbox/label filter for querying locally synced threads (§7, §8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadFilter {
+    Inbox,
+    Unread,
+    Starred,
+    Sent,
+    Drafts,
+    AllMail,
+    Label(String),
+}
+
+impl ThreadFilter {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Inbox => "Inbox",
+            Self::Unread => "Unread",
+            Self::Starred => "Starred",
+            Self::Sent => "Sent",
+            Self::Drafts => "Drafts",
+            Self::AllMail => "All Mail",
+            Self::Label(name) => name.as_str(),
+        }
+    }
+}
+
+/// Returns `true` for Gmail system labels that should stay hidden from user label chip rows.
+pub fn is_system_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "\\inbox"
+            | "\\sent"
+            | "\\draft"
+            | "\\drafts"
+            | "\\starred"
+            | "\\important"
+            | "\\all"
+            | "\\spam"
+            | "\\trash"
+    ) || lower.starts_with("[gmail]/")
+        || lower.starts_with("[google mail]/")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
